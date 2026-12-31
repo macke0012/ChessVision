@@ -23,7 +23,7 @@ import argparse
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import chess
@@ -34,13 +34,18 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from chessvision.cv_globals import BOARD_SIZE  # noqa: E402
-from chessvision.digital_board import BoardNotFound, board_to_squares, find_board, highlighted_squares  # noqa: E402
+from chessvision.digital_board import (  # noqa: E402
+    BoardNotFound, board_still_aligned, board_to_squares, find_board, highlighted_squares,
+)
 
 DEFAULT_WEIGHTS = REPO / "weights" / "yolo_classifier_screenshots.pt"
 DETECT_MAX_SIDE = 1600  # find the board on a downscaled copy for speed, crop from full resolution
 REGION_DETECT_MAX_SIDE = 800  # when capturing just the board's region, the board fills it: go smaller
 REGION_MARGIN = 0.05    # once found, capture only the board plus this fraction of its size around it
 UNCHANGED_DIFF = 3.0    # max mean grey difference per square (0-255) to treat the board as unchanged
+FRAME_STEP = 4          # unchanged-frame check: compare every 4th pixel ...
+FRAME_BLOCKS = 16       # ... averaged over a 16x16 grid of blocks
+FRAME_DIFF = 2.0        # max mean grey difference per block (0-255) to treat the whole frame as unchanged
 
 Rect = tuple[int, int, int, int]  # left, top, width, height in screen points
 
@@ -77,17 +82,41 @@ class Recognizer:
         self.device = "mps" if torch.backends.mps.is_available() else "cpu"
         # class folders were B, K, ..., _b, _k, ..., f  ->  piece symbols, 'f' = empty
         self.labels = [self.model.names[i].lstrip("_") for i in range(len(self.model.names))]
-        self._last = None  # (squares as int16, flip, fen, uncertain) of the last classified board
+        self._last = None   # (squares as int16, flip, fen, uncertain) of the last classified board
+        self._frame = None  # (key, sampled grey frame, Result) of the last image
+
+    def reset(self) -> None:
+        """Forget the previous image, so the next one is recognized from scratch."""
+        self._last = None
+        self._frame = None
 
     def recognize(self, img: np.ndarray, flip: bool, detect_max_side: int = DETECT_MAX_SIDE) -> Result:
         start = time.perf_counter()
-        h, w = img.shape[:2]
-        scale = min(1.0, detect_max_side / max(h, w))
-        small = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else img
-        try:
-            bbox = tuple(int(round(v / scale)) for v in find_board(small))
-        except BoardNotFound:
-            return Result(None, "No board on screen", time.perf_counter() - start)
+        # same pixels as last time (a static screen): reuse the whole result, board location included
+        key = (img.shape, flip, detect_max_side)
+        sample = img[::FRAME_STEP, ::FRAME_STEP].astype(np.int16).sum(axis=2)
+        if self._frame is not None and self._frame[0] == key and _max_block_diff(sample, self._frame[1]) < 3 * FRAME_DIFF:
+            last = self._frame[2]
+            return replace(last, seconds=time.perf_counter() - start, reused=last.fen is not None)
+        previous = self._frame[2].bbox if self._frame is not None and self._frame[0] == key else None
+        result = self._recognize(img, flip, detect_max_side, start, previous)
+        self._frame = (key, sample, result)
+        return result
+
+    def _recognize(self, img: np.ndarray, flip: bool, detect_max_side: int, start: float,
+                   previous: tuple[int, int, int, int] | None = None) -> Result:
+        # Keep square crops identical while pieces move or highlights change.
+        # Always reread their contents, even when the grid has not moved.
+        if previous is not None and board_still_aligned(img, previous):
+            bbox = previous
+        else:
+            h, w = img.shape[:2]
+            scale = min(1.0, detect_max_side / max(h, w))
+            small = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else img
+            try:
+                bbox = tuple(int(round(v / scale)) for v in find_board(small))
+            except BoardNotFound:
+                return Result(None, "No board on screen", time.perf_counter() - start)
 
         _, squares, names = board_to_squares(img, bbox, flip)
         x0, y0, x1, y1 = bbox
@@ -113,6 +142,16 @@ class Recognizer:
         uncertain = int((probs.max(axis=1) < 0.6).sum())
         self._last = (squares16, flip, board.board_fen(), uncertain)
         return Result(board.board_fen(), "", time.perf_counter() - start, uncertain, bbox, highlights=highlights)
+
+
+def _max_block_diff(a: np.ndarray, b: np.ndarray, blocks: int = FRAME_BLOCKS) -> float:
+    """Largest mean absolute difference over a blocks x blocks grid of two equally sized images."""
+    h, w = a.shape
+    bh, bw = h // blocks, w // blocks
+    if bh == 0 or bw == 0:
+        return float(np.abs(a - b).max())
+    d = np.abs(a[:bh * blocks, :bw * blocks] - b[:bh * blocks, :bw * blocks])
+    return float(d.reshape(blocks, bh, blocks, bw).mean(axis=(1, 3)).max())
 
 
 def _apply_mask(frame: Frame, exclude: Rect | None) -> None:

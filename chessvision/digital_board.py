@@ -21,7 +21,20 @@ class BoardNotFound(Exception):
 
 def _strong_edges(img: np.ndarray, axis: int) -> np.ndarray:
     """Boolean map of large colour steps between neighbouring pixels along `axis`."""
-    return np.abs(np.diff(img.astype(np.int16), axis=axis)).max(axis=2) > EDGE_THRESHOLD
+    # OpenCV computes the difference directly in uint8, including for strided crops.
+    before, after = (img[:, :-1], img[:, 1:]) if axis == 1 else (img[:-1], img[1:])
+    diff = cv2.absdiff(before, after)
+    return cv2.inRange(diff, (0, 0, 0), (EDGE_THRESHOLD,) * 3) == 0
+
+
+def _soft_edges(img: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """JPEG and browser scaling can spread a square boundary across several pixels.
+    Compare pixels three apart, aligning each difference with the middle boundary.
+    """
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    ex = cv2.absdiff(gray[:, 3:], gray[:, :-3]) > 15
+    ey = cv2.absdiff(gray[3:], gray[:-3]) > 15
+    return np.pad(ex, ((0, 0), (1, 1))), np.pad(ey, ((1, 1), (0, 0)))
 
 
 def _line_centers(profile: np.ndarray, min_count: float) -> np.ndarray:
@@ -36,21 +49,23 @@ def _line_centers(profile: np.ndarray, min_count: float) -> np.ndarray:
     return np.array(centers)
 
 
-def _grids(centers: np.ndarray, min_spacing: float) -> list[tuple[float, float]]:
-    """All (first, last) line pairs that have 7 equally spaced lines between them, largest first."""
+def _grids(centers: np.ndarray, min_spacing: float, intervals: int = 8) -> list[tuple[float, float]]:
+    """All (first, last) line pairs with the requested number of equal intervals, largest first."""
     found = []
     n = len(centers)
     for i in range(n):
         for j in range(n - 1, i, -1):
-            spacing = (centers[j] - centers[i]) / 8
+            spacing = (centers[j] - centers[i]) / intervals
             if spacing < min_spacing:
                 break
-            expected = centers[i] + spacing * np.arange(1, 8)
+            expected = centers[i] + spacing * np.arange(1, intervals)
             pos = np.clip(np.searchsorted(centers, expected), 1, n - 1)
             dist = np.minimum(np.abs(centers[pos] - expected), np.abs(centers[pos - 1] - expected))
-            if (dist <= max(2.0, 0.04 * spacing)).all():
+            tolerance = max(3.0 if intervals == 6 else 2.0, 0.04 * spacing)
+            if (dist <= tolerance).all():
                 found.append((centers[i], centers[j]))
-                break
+                if intervals == 8:
+                    break
     return sorted(found, key=lambda g: g[0] - g[1])
 
 
@@ -93,21 +108,88 @@ def _check_checkerboard(board: np.ndarray) -> None:
     """Raise BoardNotFound unless the crop's squares alternate light/dark like a chessboard."""
     colors = _square_colors(board)
     parity = PARITY
-    light, dark = colors[~parity].mean(axis=0), colors[parity].mean(axis=0)
+    light, dark = np.median(colors[~parity], axis=0), np.median(colors[parity], axis=0)
     if np.linalg.norm(light - dark) < 20:
         raise BoardNotFound("detected grid has no light/dark square pattern")
     if light.mean() <= dark.mean():
         raise BoardNotFound("top-left square of detected grid is not a light square")
     to_light = np.linalg.norm(colors - light, axis=2)
     to_dark = np.linalg.norm(colors - dark, axis=2)
-    consistent = int(np.where(parity, to_dark < to_light, to_light < to_dark).sum())
+    matches = np.where(parity, to_dark < to_light, to_light < to_dark)
+    # A grid displaced by a whole file or rank can still match 56 squares.
+    # Require the checkerboard pattern to extend to all four edges.
+    if min(matches[0].sum(), matches[-1].sum(), matches[:, 0].sum(), matches[:, -1].sum()) < 5:
+        raise BoardNotFound("checkerboard stops before the outer rank or file")
+    consistent = int(matches.sum())
     if consistent < 56:
         raise BoardNotFound(f"only {consistent}/64 squares match a checkerboard pattern")
+
+
+def _interior_grids(profile: np.ndarray, threshold: float, minimum: float):
+    """Infer the outer edges from seven internal lines, even for a borderless board."""
+    centers = _line_centers(profile, threshold)
+    for first, last in _grids(centers, minimum, intervals=6):
+        # Fit all seven lines so a piece touching either end cannot skew the crop.
+        expected = np.linspace(first, last, 7)
+        lines = centers[np.abs(centers[:, None] - expected).argmin(axis=0)]
+        step = np.dot(lines, np.arange(-3, 4)) / 28  # sum of squared offsets
+        mid = lines.mean() + 1
+        start, end = round(mid - 4 * step), round(mid + 4 * step)
+        if start >= -2 and end <= len(profile) + 3:
+            yield max(0, start), min(len(profile) + 1, end)
+
+
+def _find_interior(ex, ey, img, min_spacing):
+    h, w = img.shape[:2]
+    for left, right in _interior_grids(ex.sum(axis=0), 0.14 * h, min_spacing):
+        side = right - left
+        for top, bottom in _interior_grids(ey[:, left:right].sum(axis=1), 0.32 * side, min_spacing):
+            if abs(bottom - top - side) > 0.03 * side:
+                continue
+            try:
+                _check_checkerboard(img[top:bottom, left:right])
+            except BoardNotFound:
+                continue
+            return left, top, right, bottom
+    return None
+
+
+def _aligned_axis(gray: np.ndarray) -> bool:
+    """Check for alternating light-to-dark steps at the seven predicted boundaries."""
+    h, w = gray.shape
+    # Stay near the corners of squares, away from pieces and legal-move dots.
+    rows = np.floor((np.arange(8)[:, None] + [0.16, 0.84]) * (h / 8)).astype(int)
+    edges = np.rint(np.arange(1, 8) * (w / 8)).astype(int)
+    left = gray[rows[:, :, None], edges - 3].astype(np.int16)
+    right = gray[rows[:, :, None], edges + 2]
+    signed = np.where(PARITY[:, None, :7], right - left, left - right)
+    # A highlight or arrow may obscure part of a line, but not the whole grid.
+    return np.count_nonzero((signed > 12).sum(axis=(0, 1)) >= 9) >= 5
+
+
+def board_still_aligned(img: np.ndarray, bbox: tuple[int, int, int, int]) -> bool:
+    """Reuse a crop only while the board is visibly aligned in the current frame."""
+    x0, y0, x1, y1 = bbox
+    if not (0 <= x0 < x1 <= img.shape[1] and 0 <= y0 < y1 <= img.shape[0]):
+        return False
+    if min(x1 - x0, y1 - y0) < 96:
+        return False
+    crop = img[y0:y1, x0:x1]
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    if not (_aligned_axis(gray) and _aligned_axis(gray.T)):
+        return False
+    try:
+        _check_checkerboard(crop)
+    except BoardNotFound:
+        return False
+    return True
 
 
 def find_board(img: np.ndarray) -> tuple[int, int, int, int]:
     """Locate an axis-aligned digital chessboard in a BGR image. Returns (x0, y0, x1, y1), end-exclusive."""
     h, w = img.shape[:2]
+    if min(h, w) < 32:
+        raise BoardNotFound("image too small for a board")
     ex, ey = _strong_edges(img, axis=1), _strong_edges(img, axis=0)
     min_spacing = 0.15 * min(h, w) / 8
     reasons = []
@@ -134,6 +216,13 @@ def find_board(img: np.ndarray) -> tuple[int, int, int, int]:
             continue
         return x0, y0, x1, y1
 
+    interior = _find_interior(ex, ey, img, min_spacing)
+    if interior is not None:
+        return interior
+    # Faint inner boundaries still have to pass the same 64-square colour check.
+    interior = _find_interior(*_soft_edges(img), img, min_spacing)
+    if interior is not None:
+        return interior
     raise BoardNotFound("; ".join(reasons) or "no 8x8 grid found")
 
 
