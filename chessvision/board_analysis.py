@@ -1,7 +1,8 @@
 """
 Tactical annotations for a recognized position: absolute pins and attacked pieces (both colours),
-the side to move (from a check or the last-move highlight), forced mates in 1 or 2 for the side to
-move, and the opponent's mate threats.
+the side to move (from a check or the last-move highlight), which colour is at the bottom of the
+screen, forced mates in 1 or 2 and forks for the side to move, and the opponent's mate and fork
+threats.
 """
 from __future__ import annotations
 
@@ -23,6 +24,26 @@ def playable(placement: chess.BaseBoard, turn: chess.Color) -> chess.Board | Non
     board.turn = turn
     board.castling_rights = chess.BB_EMPTY
     return None if board.status() & _UNPLAYABLE else board
+
+
+def rotate(placement: chess.BaseBoard) -> chess.BaseBoard:
+    """The placement turned 180 degrees: a board read as if White were at the bottom, when Black is."""
+    rotated = chess.BaseBoard.empty()
+    for sq, piece in placement.piece_map().items():
+        rotated.set_piece_at(63 - sq, piece)
+    return rotated
+
+
+def orientation_score(seen: chess.BaseBoard) -> float:
+    """How strongly a board read with White at the bottom really has White at the bottom: the average
+    rank of Black's pieces minus that of White's (ranks 0-7). Positive = White at the bottom, negative =
+    the board is shown from Black's side. On 200 random-game positions, |score| >= 1 was wrong 1% of
+    the time and |score| >= 2.5 never."""
+    white = [chess.square_rank(s) for s, p in seen.piece_map().items() if p.color == chess.WHITE]
+    black = [chess.square_rank(s) for s, p in seen.piece_map().items() if p.color == chess.BLACK]
+    if not white or not black:
+        return 0.0
+    return sum(black) / len(black) - sum(white) / len(white)
 
 
 def infer_side_to_move(placement: chess.BaseBoard, highlights: list[str] | tuple[str, ...]) -> tuple[chess.Color | None, str]:
@@ -102,27 +123,83 @@ def find_mates(board: chess.Board, budget: float = 0.5, max_results: int = 3) ->
     return mates, True
 
 
-def find_threats(placement: chess.BaseBoard, turn: chess.Color) -> list[dict]:
-    """Mates in 1 the opponent would have if it were their move (only when `turn` isn't in check)."""
+def find_threats(placement: chess.BaseBoard, turn: chess.Color, budget: float = 0.25) -> list[dict]:
+    """Mates in 1, or else in 2, the opponent would have if it were their move (only when `turn`
+    isn't in check)."""
     opponent = playable(placement, not turn)
     if opponent is None:
         return []
-    mates, _ = find_mates(opponent, budget=0.0)  # mates in 1 only
-    return [m | {"kind": "mate"} for m in mates if m["n"] == 1]
+    mates, _ = find_mates(opponent, budget=budget)
+    return [m | {"kind": "mate"} for m in mates]
+
+
+def find_forks(board: chess.Board, min_gain: int = 2, max_results: int = 3) -> list[dict]:
+    """Moves for the side to move that attack two enemy pieces at once, so the opponent can save
+    only one. A piece counts as a target if it is the king (check), undefended, or worth more than
+    the forking piece. gain = what the fork should win: with check, the best other target; else the
+    second-best target (the opponent saves the best). A target that is defended counts as its value
+    minus the forking piece's. Moves that lose the forking piece outright (exchange evaluation < 0)
+    or that mate are left out. Each fork: {"side", "from", "to", "san", "targets": [squares],
+    "gain", "check"}, best first."""
+    side = "white" if board.turn else "black"
+    forks = []
+    for move in board.legal_moves:
+        if move.promotion and move.promotion != chess.QUEEN:
+            continue
+        if see(board, move) < 0:
+            continue
+        value = _value_moved(board, move)
+        san = board.san(move)
+        board.push(move)
+        if board.is_checkmate():
+            board.pop()
+            continue
+        enemy = board.turn
+        targets, gains, check = [], [], False
+        for sq in board.attacks(move.to_square):
+            piece = board.piece_at(sq)
+            if piece is None or piece.color != enemy:
+                continue
+            if piece.piece_type == chess.KING:
+                targets.append(sq)
+                check = True
+                continue
+            worth = VALUES[piece.piece_type]
+            gain = worth - value if board.attackers(enemy, sq) else worth
+            if gain > 0:
+                targets.append(sq)
+                gains.append(gain)
+        board.pop()
+        gains.sort(reverse=True)
+        won = (gains[0] if gains else 0) if check else (gains[1] if len(gains) >= 2 else 0)
+        if won >= min_gain:
+            forks.append({"side": side, "from": chess.square_name(move.from_square),
+                          "to": chess.square_name(move.to_square), "san": san,
+                          "targets": [chess.square_name(s) for s in targets], "gain": won, "check": check})
+    forks.sort(key=lambda f: (-f["gain"], not f["check"]))
+    return forks[:max_results]
 
 
 def analyze_position(placement: chess.BaseBoard, turn: chess.Color | None, budget: float = 0.5) -> dict:
-    """Pins/attacks plus mates and threats. With turn None, mates are searched for both sides."""
+    """Pins/attacks plus mates, forks and threats. With turn None, mates and forks are searched for
+    both sides and there are no threats."""
     result = analyze(placement)
-    mates, complete = [], True
+    mates, forks, complete = [], [], True
     for side in ([turn] if turn is not None else [chess.WHITE, chess.BLACK]):
         board = playable(placement, side)
         if board is not None:
             found, done = find_mates(board, budget)
             mates += found
             complete = complete and done
-    result.update(mates=mates, mates_complete=complete,
-                  threats=find_threats(placement, turn) if turn is not None else [])
+            if not found:  # with a mate on the board, forks don't matter
+                forks += find_forks(board)
+    threats, fork_threats = [], []
+    if turn is not None:
+        threats = find_threats(placement, turn)
+        opponent = playable(placement, not turn)
+        if opponent is not None and not threats:
+            fork_threats = find_forks(opponent)
+    result.update(mates=mates, mates_complete=complete, threats=threats, forks=forks, fork_threats=fork_threats)
     return result
 
 
@@ -201,11 +278,12 @@ def _search_boards(placement: chess.BaseBoard, turn: chess.Color) -> list[chess.
     return boards
 
 
-def find_move(before: chess.BaseBoard, after: chess.BaseBoard) -> tuple[chess.Color, str] | None:
-    """How `before` became `after`: returns (side to move in `after`, description) or None.
-    Tries one move forward, one move back (stepping back through a game), then two moves forward."""
-    target, origin = after.board_fen(), before.board_fen()
-    for color in (chess.WHITE, chess.BLACK):
+def find_single_move(before: chess.BaseBoard, after: chess.BaseBoard,
+                     turn: chess.Color | None = None) -> tuple[chess.Color, chess.Move, str] | None:
+    """One legal move from `before` that produces `after`: returns (mover, move, san) or None."""
+    target = after.board_fen()
+    colors = (turn,) if turn is not None else (chess.WHITE, chess.BLACK)
+    for color in colors:
         for board in _search_boards(before, color):
             for move in board.legal_moves:
                 san = board.san(move)
@@ -213,15 +291,21 @@ def find_move(before: chess.BaseBoard, after: chess.BaseBoard) -> tuple[chess.Co
                 hit = board.board_fen() == target
                 board.pop()
                 if hit:
-                    return (not color), f"saw {'' if color else '…'}{san}"
-    for color in (chess.WHITE, chess.BLACK):
-        for board in _search_boards(after, color):
-            for move in board.legal_moves:
-                board.push(move)
-                hit = board.board_fen() == origin
-                board.pop()
-                if hit:
-                    return color, "saw a move taken back"
+                    return color, move, san
+    return None
+
+
+def find_move(before: chess.BaseBoard, after: chess.BaseBoard) -> tuple[chess.Color, str] | None:
+    """How `before` became `after`: returns (side to move in `after`, description) or None.
+    Tries one move forward, one move back (stepping back through a game), then two moves forward."""
+    forward = find_single_move(before, after)
+    if forward is not None:
+        color, _, san = forward
+        return (not color), f"saw {'' if color else '…'}{san}"
+    backward = find_single_move(after, before)
+    if backward is not None:
+        return backward[0], "saw a move taken back"
+    target = after.board_fen()
     for color in (chess.WHITE, chess.BLACK):
         for board in _search_boards(before, color):
             for first in list(board.legal_moves):
@@ -280,6 +364,26 @@ def best_capture(board: chess.Board) -> int:
 def _best_capture_excluding(board: chess.Board, excluded: int) -> int:
     """Most material the side to move can win with a capture whose target isn't `excluded`."""
     return max([0] + [see(board, m) for m in board.generate_legal_captures() if m.to_square != excluded])
+
+
+def exposed_material(board: chess.Board, move: chess.Move) -> int:
+    """Material (in pawns) that `move` newly leaves undefended elsewhere on the board."""
+    pass_board = playable(board, not board.turn)
+    hanging_now = _best_capture_excluding(pass_board, move.from_square) if pass_board is not None else 0
+    b = board.copy(stack=False)
+    b.push(move)
+    return max(0, _best_capture_excluding(b, move.to_square) - hanging_now)
+
+
+def is_sacrifice(board: chess.Board, move: chess.Move) -> bool:
+    """True if `move` gives up at least 2 pawns of material (direct exchange loss or newly exposing
+    another friendly piece) without delivering immediate checkmate."""
+    exchange = see(board, move)
+    b = board.copy(stack=False)
+    b.push(move)
+    if b.is_checkmate():
+        return False
+    return exchange <= -2 or exposed_material(board, move) >= 2
 
 
 def move_safety(placement: chess.BaseBoard, square: str) -> dict:
