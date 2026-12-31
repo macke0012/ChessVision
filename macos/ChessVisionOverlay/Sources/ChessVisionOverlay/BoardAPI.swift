@@ -28,10 +28,64 @@ struct Analysis: Decodable {
         let kind: String?
     }
 
+    /// A move that attacks two pieces at once (or gives check and attacks a piece): `gain` is what it
+    /// should win, `targets` the squares it hits.
+    struct Fork: Decodable {
+        let side: String
+        let from: String
+        let to: String
+        let san: String
+        let targets: [String]
+        let gain: Int
+        let check: Bool
+    }
+
+    /// Stockfish's view of the position (analysed in the background by the API).
+    struct Engine: Decodable {
+        let state: String   // "ready", "thinking", "needs side to move", "illegal position", "not installed"
+        struct BestMove: Decodable {
+            let from: String
+            let to: String
+            let san: String
+        }
+        let bestMove: BestMove?
+        let brilliantMove: BestMove?
+        let cp: Int?        // centipawns from White's side
+        let mate: Int?      // moves to mate from White's side (negative = Black mates)
+        let win: Double?    // White's winning chances, -1...1
+        let depth: Int?
+        let elo: Int?
+        let critical: Bool? // the side to move has only one move that keeps the evaluation
+        let loss: Double?   // pawns the next-best move gives away
+
+        var text: String {
+            if let mate { return mate == 0 ? "#" : "M\(abs(mate))" }
+            if let cp { return String(format: "%+.1f", Double(cp) / 100) }
+            return ""
+        }
+    }
+
+    /// Stockfish's view of the move that was just played to reach this position.
+    struct MoveReview: Decodable {
+        let state: String    // "ready", "thinking", "illegal position", "not installed"
+        let side: String?
+        let from: String?
+        let to: String?
+        let san: String?
+        let kind: String?    // "brilliant", "great", "best", "excellent", "good", "inaccuracy", "mistake", "blunder"
+        let symbol: String?
+        let label: String?
+        let drop: Double?
+        let reason: String?
+        let best: Engine.BestMove?
+    }
+
     let found: Bool
     let image: [Int]
     let bbox: [Double]?     // x0, y0, x1, y1 in image pixels
     let fen: String?
+    let flip: Bool?         // board shown from Black's side (worked out by the API when flip=auto)
+    let flipSource: String?
     let uncertain: Int?
     let reused: Bool?
     let ms: Double?
@@ -43,6 +97,10 @@ struct Analysis: Decodable {
     let mates: [Mate]?
     let matesComplete: Bool?
     let threats: [Mate]?
+    let forks: [Fork]?      // forks for the side to move (both sides when it's unknown)
+    let forkThreats: [Fork]?  // forks the opponent would have if it were their move
+    let engine: Engine?
+    let moveReview: MoveReview?
 
     static func decode(_ data: Data) throws -> Analysis {
         let decoder = JSONDecoder()
@@ -126,13 +184,14 @@ final class BoardAPI {
         return try JSONDecoder().decode(MoveSafety.self, from: data)
     }
 
-    /// turn: "auto", "white" or "black"
-    func analyze(jpeg: Data, flip: Bool, region: Bool, turn: String = "auto") async throws -> Analysis {
+    /// flip: "auto", "0" (White at the bottom) or "1" (Black at the bottom); turn: "auto", "white" or "black"
+    func analyze(jpeg: Data, flip: String, region: Bool, turn: String = "auto", elo: Int? = nil) async throws -> Analysis {
         var components = URLComponents(url: baseURL.appendingPathComponent("analyze"), resolvingAgainstBaseURL: false)!
         components.queryItems = [
-            URLQueryItem(name: "flip", value: flip ? "1" : "0"),
+            URLQueryItem(name: "flip", value: flip),
             URLQueryItem(name: "region", value: region ? "1" : "0"),
             URLQueryItem(name: "turn", value: turn),
+            URLQueryItem(name: "elo", value: elo.map(String.init) ?? "full"),
         ]
         var request = URLRequest(url: components.url!)
         request.httpMethod = "POST"

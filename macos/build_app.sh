@@ -20,8 +20,16 @@ fi
 
 (cd "$HERE/ChessVisionOverlay" && swift build -c release)
 
+# Validate every move before replacing the previous app.
+BOOK="$HERE/build/openings.json"
+ECO="$HERE/build/eco.json"
+mkdir -p "$HERE/build"
+"$PYTHON" "$HERE/build_openings.py" "$BOOK" "$ECO"
+
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mv "$BOOK" "$APP/Contents/Resources/openings.json"
+mv "$ECO" "$APP/Contents/Resources/eco.json"
 cp "$HERE/ChessVisionOverlay/.build/release/ChessVisionOverlay" "$APP/Contents/MacOS/ChessVisionOverlay"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
@@ -48,6 +56,12 @@ PLIST
   "$PYTHON" "$REPO" "$PORT" > "$APP/Contents/Resources/config.json"
 
 # Ad-hoc signing ("-") changes the signature on every build, so macOS asks for Screen Recording again
-# after each rebuild. Set CV_SIGN_IDENTITY to a code-signing certificate's name to keep the permission.
-codesign --force --sign "${CV_SIGN_IDENTITY:--}" "$APP"
-echo "Built: $APP"
+# after each rebuild. Use CV_SIGN_IDENTITY if set, else the first valid code-signing identity in
+# the keychain, falling back to "-" only when none is installed.
+SIGN_IDENTITY="${CV_SIGN_IDENTITY:-}"
+if [ -z "$SIGN_IDENTITY" ]; then
+  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -nE 's/^[[:space:]]*[0-9]+\) ([0-9A-F]{40}) ".*".*/\1/p' | head -n 1 || true)"
+fi
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+codesign --force --sign "$SIGN_IDENTITY" "$APP"
+echo "Built: $APP (signed with $SIGN_IDENTITY)"

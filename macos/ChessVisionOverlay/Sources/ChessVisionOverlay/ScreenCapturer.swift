@@ -39,12 +39,15 @@ final class ScreenCapturer {
         display = nil
     }
 
-    /// Returns the image and the captured rect in display points.
+    /// Returns the image and the captured rect in display points. The whole screen is captured at 1
+    /// pixel per point; a board region at ~700 pixels across (up to the display's own scale), since
+    /// recognition resizes the board to 512 pixels anyway. Fewer pixels = faster capture and analysis.
     func capture(region: CGRect?) async throws -> (CGImage, CGRect) {
         if filter == nil { try await prepare() }
         guard let filter else { throw CaptureError.noDisplay }
         let rect = (region ?? displayBounds).integral.intersection(displayBounds)
-        let scale = CGFloat(filter.pointPixelScale)
+        let maxScale = CGFloat(filter.pointPixelScale)
+        let scale = region == nil ? 1 : min(maxScale, max(1, 704 / max(rect.width, 1)))
         let config = SCStreamConfiguration()
         config.sourceRect = rect
         config.width = max(1, Int(rect.width * scale))

@@ -6,5 +6,6 @@ let package = Package(
     platforms: [.macOS(.v14)],
     targets: [
         .executableTarget(name: "ChessVisionOverlay", path: "Sources/ChessVisionOverlay"),
+        .testTarget(name: "ChessVisionOverlayTests", dependencies: ["ChessVisionOverlay"], path: "Tests/ChessVisionOverlayTests"),
     ]
 )
