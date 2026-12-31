@@ -30,6 +30,7 @@ dist/
 .notes
 macos/build/
 macos/ChessVisionOverlay/.build/
+graphify-out/
 .DS_Store
 sq_new/
 yolo_ds/

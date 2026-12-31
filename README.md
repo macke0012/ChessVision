@@ -107,22 +107,33 @@ python scripts/live_board.py
 
 `macos/ChessVisionOverlay` is a menu-bar app (Swift, macOS 14+) that draws over the board on screen:
 
+- which colour is at the bottom, worked out from where each side's pieces stand (or set in the menu),
 - the side to move, worked out from a check, the moves it sees being played (also when stepping back through a game), or the last-move highlight (or set in the menu),
 - when you hover over (or drag) a piece: every square it can move to, green if safe, yellow for an equal trade, red with the material lost for a blunder (exchange evaluation on the square plus pieces the move leaves hanging),
 - forced mates in 1 or 2 for the side to move (green arrow, M1/M2; the full line is in the menu),
-- mates the opponent threatens if it were their move (dashed red arrow),
+- mates in 1 or 2 the opponent threatens if it were their move (dashed red arrow, THREAT # / THREAT M2),
+- optional **Show top engine move (Stockfish)** in the menu bar (off by default). A cyan arrow and move notation in the turn strip show the top choice for the side to move once analysis finishes. If the turn is unknown, select White or Black in the menu.
+- an eval bar beside the board and a warning (orange frame, "Critical move for White") when the side to move has only one move that keeps the evaluation, both from Stockfish running in the background (the warning doesn't say which move),
+- forks: moves that hit two pieces at once (or give check and hit a piece) and should win at least 2 points, for the side to move (pink arrow, FORK +N) and for the opponent if it were their move (dashed pink arrow),
 - pieces in danger (check, undefended, or attacked by a cheaper piece): red for the side to move, blue for opponent pieces you can win, with arrows from the attackers,
 - pinned pieces (purple, dashed line from the pinning piece to the king) and, optionally, attacked-but-defended pieces (orange).
 
-Using this during a live game is outside assistance, which chess.com and lichess forbid; use it for analysis, reviewing games and watching. It captures the screen 4 times a second with ScreenCaptureKit (leaving out its own overlay), and gets the position and analysis from `scripts/board_api.py`, which it starts itself.
+**Practicing openings on macOS** — On a practice or analysis board, choose **♞ → Opening guide** and select an opening. The gold arrow shows the next move for either side. The strip gives the opening name, move number, notation and side. Play the moves yourself. ChessVision matches the position after each move, so you can also step backward or join a line in progress.
+
+The offline book contains 19 openings with 48 sample lines. The first line is the default. Supported alternative replies switch lines automatically. **Off line** means the position is outside the selected opening. **Line complete** marks the end of a continuation. **Check side to move** means the detected or manually set turn conflicts with the practice line. Stockfish’s optional cyan arrow can appear when there is no opening suggestion. **Copy practice line** copies the matching line in algebraic notation, or the default if none matches. The opening is remembered across launches. Select **Off** to clear it.
+
+Using this during a live game is outside assistance, which chess.com and lichess forbid; use it for analysis, reviewing games and watching. It captures the screen up to about 16 times a second (one capture every 0.06 s, fewer when recognition takes longer) with ScreenCaptureKit (leaving out its own overlay), and gets the position and analysis from `scripts/board_api.py`, which it starts itself.
 
 ```
 python3.10 -m venv .venv && .venv/bin/pip install -r requirements-live.txt
+brew install stockfish        # optional: eval bar and critical-move warnings
 macos/build_app.sh
 open "macos/build/ChessVision Overlay.app"
 ```
 
-On first launch, allow "ChessVision Overlay" under System Settings > Privacy & Security > Screen & System Audio Recording, then quit and reopen it. The ♞ menu has the toggles (Black at bottom, which annotations to show), a legend and Copy FEN. The API log is in `~/Library/Logs/ChessVisionOverlay/board_api.log`.
+The overlay's tests (board anchoring and the opening book) run with `swift test` in `macos/ChessVisionOverlay`. They need Xcode's toolchain: run `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer` once, or prefix the command with `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`. The opening-book test reads the book from the built app and is skipped until `macos/build_app.sh` has run.
+
+If capture is paused, choose **♞ → Request or Retry Screen Recording…**. Allow ChessVision Overlay in System Settings > Privacy & Security > Screen & System Audio Recording, then retry or reopen the app. Denying access leaves capture paused until you retry or relaunch. The ♞ menu has the toggles (board orientation, side to move, which annotations to show), a legend and Copy FEN. The API log is in `~/Library/Logs/ChessVisionOverlay/board_api.log`.
 
 There is no Windows version yet; [docs/windows-spec.md](docs/windows-spec.md) is a spec for building one that reuses the same board API.
 
