@@ -1,8 +1,10 @@
-from tensorflow.keras.models import Model
-from tensorflow.keras.layers import Input, concatenate, Conv2D, MaxPooling2D, Activation, UpSampling2D, BatchNormalization, Flatten, Dense
-from tensorflow.keras.optimizers import RMSprop, Adam
+from tensorflow import keras
+from keras.models import Model
+from keras.layers import Input, concatenate, Conv2D, MaxPooling2D, Activation, UpSampling2D, BatchNormalization, Flatten, Dense
+from keras.optimizers import RMSprop, Adam
 
 from chessvision.model.losses import bce_dice_loss, dice_loss, weighted_bce_dice_loss, weighted_dice_loss, dice_coeff
+
 
 def load_extractor(weights=None):
     print("Loading board extraction model..")
@@ -11,6 +13,7 @@ def load_extractor(weights=None):
         model.load_weights(weights)
     print("\rLoading board extraction model.. DONE")
     return model
+
 
 def get_unet_256(input_shape=(256, 256, 3),
                  num_classes=1):
@@ -143,6 +146,7 @@ def get_unet_256(input_shape=(256, 256, 3),
 
     return model
 
+
 def get_unet_coords(input_shape=(256, 256, 3),
                  num_classes=1):
 
@@ -207,6 +211,6 @@ def get_unet_coords(input_shape=(256, 256, 3),
 
     model = Model(inputs=inputs, outputs=classify)
 
-    model.compile(optimizer=RMSprop(lr=0.0001), loss="mean_squared_error", metrics=["mse"])
+    model.compile(optimizer=RMSprop(learning_rate=0.0001), loss="mean_squared_error", metrics=["mse"])
 
     return model

@@ -1,7 +1,8 @@
 import os
 import logging
 import cv2
-from tensorflow.keras.models import load_model
+from tensorflow import keras
+from keras.models import load_model
 
 from .board_classifier import classify_board
 from .board_extractor import extract_board

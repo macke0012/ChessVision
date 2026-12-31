@@ -1,5 +1,5 @@
-import tensorflow.keras
-from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau, ModelCheckpoint
+from tensorflow import keras
+from keras.callbacks import EarlyStopping, ReduceLROnPlateau, ModelCheckpoint
 import numpy as np
 import time
 import argparse
@@ -15,7 +15,7 @@ from dataset_utils import get_validation_generator_matrix, get_training_generato
 #         valid_generator, filenames = get_validation_generator(batch_size=args.batch_size, return_filenames=True)
 #     elif split == "train":
 #         valid_generator, filenames = get_training_generator(sample=None, batch_size=args.batch_size, return_filenames=True)
-    
+#
 #     ## Predict all validation examples
 #     test_table = wandb.Table(columns=["image", "prediction", "true_label", "filename"])
 #     num_batches = len(valid_generator)
@@ -23,22 +23,23 @@ from dataset_utils import get_validation_generator_matrix, get_training_generato
 #     for batch in range(num_batches):
 #         X, y = valid_generator[batch]
 #         predictions = model.predict(X)
-        
+#
 #         predictions = np.argmax(predictions, axis=1)
 #         true_labels = np.argmax(y, axis=1)
-
+#
 #         predictions = [inverse_labels[x] for x in predictions]
 #         true_labels = [inverse_labels[x] for x in true_labels]
-
+#
 #         for i in range(len(true_labels)):
 #             img = X[i]
 #             if predictions[i] != true_labels[i]:
 #                 test_table.add_data(wandb.Image(img), predictions[i], true_labels[i], filenames[batch*args.batch_size + i])
-
+#
 #     print("Logging table")
 #     test_data_at = wandb.Artifact(f"misclassified_{split}_predictions", type="predictions")
 #     test_data_at.add(test_table, "predictions")
 #     run.log_artifact(test_data_at)
+
 
 def return_misclassified_examples(X, y, model):
     y_hat = model.predict(X)
@@ -46,10 +47,11 @@ def return_misclassified_examples(X, y, model):
     true_labels = np.argmax(y, axis=1)
     return X[predictions != true_labels], y[predictions != true_labels]
 
+
 if __name__ == "__main__":
 
     print("Running training job for the square classifier ensemble...")
-    
+
     date = datetime.datetime.now().strftime("%m-%d-%Y-%H-%M")
     os.mkdir(os.path.join(cv_globals.classifier_1_weights_dir, date), 0o777)
     os.mkdir(os.path.join(cv_globals.classifier_2_weights_dir, date), 0o777)
@@ -74,26 +76,26 @@ if __name__ == "__main__":
     print("Training model 1 on {} samples".format(N_train))
     print("Validating on {} samples".format(N_valid*batch_size))
 
-    model1.compile(loss=tensorflow.keras.losses.categorical_crossentropy,
-                  optimizer=tensorflow.keras.optimizers.Adam(),
+    model1.compile(loss=keras.losses.CategoricalCrossentropy(),
+                  optimizer=keras.optimizers.Adam(),
                   metrics=['accuracy'])
-    model2.compile(loss=tensorflow.keras.losses.categorical_crossentropy,
-                  optimizer=tensorflow.keras.optimizers.Adam(),
+    model2.compile(loss=keras.losses.CategoricalCrossentropy(),
+                  optimizer=keras.optimizers.Adam(),
                   metrics=['accuracy'])
-    model3.compile(loss=tensorflow.keras.losses.categorical_crossentropy,
-                  optimizer=tensorflow.keras.optimizers.Adam(),
+    model3.compile(loss=keras.losses.CategoricalCrossentropy(),
+                  optimizer=keras.optimizers.Adam(),
                   metrics=['accuracy'])
 
     callbacks = [ModelCheckpoint(monitor='val_loss', filepath=weights_1_filename, save_best_only=True, save_weights_only=False)]
 
     start = time.time()
-    
+
     model1.fit(x=X_train, y=y_train,
               epochs=10,
               verbose=1,
               callbacks=[ModelCheckpoint(monitor='val_loss', filepath=weights_1_filename, save_best_only=True, save_weights_only=False)],
               validation_data=(X_valid, y_valid),)
-    
+
     X_train, y_train = return_misclassified_examples(X_train, y_train, model1)
     print("Training model 2 on {} samples".format(len(X_train)))
 
@@ -102,16 +104,16 @@ if __name__ == "__main__":
               verbose=1,
               callbacks=[ModelCheckpoint(monitor='accuracy', filepath=weights_2_filename, save_best_only=True, save_weights_only=False)],
               validation_data=(X_valid, y_valid),)
-    
+
     X_train, y_train = return_misclassified_examples(X_train, y_train, model2)
     print("Training model 3 on {} samples".format(len(X_train)))
-    
+
     model3.fit(x=X_train, y=y_train,
               epochs=20,
               verbose=1,
               callbacks=[ModelCheckpoint(monitor='accuracy', filepath=weights_3_filename, save_best_only=True, save_weights_only=False)],
               validation_data=(X_valid, y_valid),)
-    
+
     duration = time.time() - start
     print("Training the square classifier ensemble took {} minutes and {} seconds".format(int(np.floor(duration / 60)), int(np.round(duration % 60))))
 
@@ -124,4 +126,3 @@ if __name__ == "__main__":
     # classifier = load_classifier(weights="")
     # test_data_gen = get_test_generator()
     # results = run_tests(test_data_gen, extractor, classifier)
-    

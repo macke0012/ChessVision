@@ -5,18 +5,18 @@ import sys
 import time
 from collections import Counter
 import numpy as np
-import tensorflow
+from tensorflow import keras
 from dataset_utils import (get_class_weights, get_training_generator,
                            get_validation_generator, install_data,
                            inverse_labels)
 
 from quilt.data.gudbrandtandberg import chesspieces as pieces
 from sklearn.utils import class_weight, shuffle
-from tensorflow.keras.callbacks import (EarlyStopping, ModelCheckpoint,
-                                        ReduceLROnPlateau, TensorBoard)
-from tensorflow.keras.preprocessing.image import ImageDataGenerator
-from tensorflow.keras.utils import to_categorical
-from wandb.keras import WandbCallback
+from keras.callbacks import (EarlyStopping, ModelCheckpoint,
+                            ReduceLROnPlateau, TensorBoard)
+from keras.preprocessing.image import ImageDataGenerator
+from keras.utils import to_categorical
+from wandb.integration.keras import WandbMetricsLogger, WandbModelCheckpoint
 
 import chessvision.cv_globals as cv_globals
 import wandb
@@ -27,7 +27,7 @@ def train(config=None):
     with wandb.init(config=config):
         config = wandb.config
         print("Running training job for the square classifier...")
-        
+
         sample = config.get("sample") or None
         batch_size = config.get("batch_size") or 32
         epochs = config.get("epochs") or 30
@@ -52,7 +52,7 @@ def train(config=None):
         print("Training on {} samples".format(N_train*batch_size))
         print("Validating on {} samples".format(N_valid*batch_size))
 
-        model.compile(loss=tensorflow.keras.losses.categorical_crossentropy,
+        model.compile(loss=keras.losses.CategoricalCrossentropy(),
                     optimizer=optimizer,
                     metrics=['accuracy'])
 
@@ -60,25 +60,24 @@ def train(config=None):
                                 patience=10,
                                 verbose=1,
                                 min_delta=1e-4),
-                    ReduceLROnPlateau(monitor='val_loss',  
+                    ReduceLROnPlateau(monitor='val_loss',
                                     factor=0.1,
                                     patience=5,
                                     verbose=1,
                                     min_delta=1e-4),
-                    WandbCallback()]
+                    WandbMetricsLogger(),
+                    WandbModelCheckpoint(filepath="best_model.h5", save_best_only=True)]
 
         start = time.time()
-        model.fit(x=train_generator,
-                  steps_per_epoch=N_train,
+        model.fit(train_generator,
                   epochs=epochs,
                   class_weight=class_weights,
                   verbose=1,
                   callbacks=callbacks,
-                  validation_data=valid_generator,
-                  validation_steps=N_valid)
+                  validation_data=valid_generator)
 
         duration = time.time() - start
-        
+
         print("Training the square classifier took {} minutes and {} seconds".format(int(np.floor(duration / 60)), int(np.round(duration % 60))))
 
 

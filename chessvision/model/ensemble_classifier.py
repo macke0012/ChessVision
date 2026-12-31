@@ -1,5 +1,7 @@
-from tensorflow.keras.models import load_model
+from tensorflow import keras
+from keras.models import load_model
 import numpy as np
+
 
 class EnsembleSquareClassifier:
 
@@ -7,7 +9,7 @@ class EnsembleSquareClassifier:
         self.models = []
         for model_file in model_files:
             self.models.append(load_model(model_file))
-        
+
         self.weights = weights
         if not weights:
             self.weights = [1./len(model_files)]*len(model_files)

@@ -1,9 +1,10 @@
-from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau, ModelCheckpoint
-from tensorflow.keras.preprocessing.image import ImageDataGenerator
+from tensorflow import keras
+from keras.callbacks import EarlyStopping, ReduceLROnPlateau, ModelCheckpoint
+from keras.preprocessing.image import ImageDataGenerator
 from sklearn.model_selection import train_test_split
 from chessvision.model.augmentations import randomHueSaturationValue, randomShiftScaleRotate, randomHorizontalFlip
 import numpy as np
-import cv2 
+import cv2
 import chessvision.cv_globals as cv_globals
 from chessvision.util import listdir_nohidden
 from chessvision.model.u_net import load_extractor
@@ -17,20 +18,22 @@ import math
 
 from quilt.data.gudbrandtandberg import chessboard_segmentation as chessboards
 
+
 def install_data():
     quilt.install("gudbrandtandberg/chessboard_segmentation")
+
 
 def get_data(node, split=None):
 
     images = []
     masks  = []
-    
+
     img_nodes   = node["images"]
     mask_nodes  = node["masks"]
 
     i = 0
     for img, mask in zip(img_nodes, mask_nodes):
-       
+
         _img  = cv2.imread(img())
         _mask = cv2.imread(mask(), cv2.IMREAD_GRAYSCALE)
 
@@ -44,11 +47,13 @@ def get_data(node, split=None):
 
     return images, masks
 
+
 def matrix():
     def _matrix(node, paths):
         images, masks = get_data(node)
         return images, masks
     return _matrix
+
 
 def get_training_generator(images, masks, batch_size=16, sample=None):
     N = len(images)
@@ -85,6 +90,7 @@ def get_training_generator(images, masks, batch_size=16, sample=None):
             y_batch = np.array(y_batch, np.float32) / 255
             yield x_batch, y_batch
 
+
 def get_validation_generator(images, masks, batch_size=16):
     N = len(images)
     while True:
@@ -101,6 +107,7 @@ def get_validation_generator(images, masks, batch_size=16):
             x_batch = np.array(x_batch, np.float32) / 255
             y_batch = np.array(y_batch, np.float32) / 255
             yield x_batch, y_batch
+
 
 if __name__ == "__main__":
 
@@ -155,13 +162,11 @@ if __name__ == "__main__":
                                 save_weights_only=True)]
 
     start = time.time()
-    model.fit_generator(generator=training_generator,
-                        steps_per_epoch=np.ceil(float(N_train / float(args.batch_size))),
+    model.fit(training_generator,
                         epochs=args.epochs,
                         verbose=1,
                         callbacks=callbacks,
-                        validation_data=validation_generator,
-                        validation_steps=np.ceil(float(N_valid) / float(args.batch_size)))
+                        validation_data=validation_generator)
 
     duration = time.time() - start
     print("Training the board_extractor took {} minutes and {} seconds".format(int(np.floor(duration / 60)), int(np.round(duration % 60))))

@@ -1,8 +1,8 @@
 from sklearn.model_selection import cross_val_predict
 from chessvision.model.square_classifier import load_classifier
 import chessvision.cv_globals as cv_globals
-from tensorflow.keras.wrappers.scikit_learn import KerasClassifier
-import tensorflow
+from keras.wrappers.scikit_learn import KerasClassifier
+from tensorflow import keras
 from dataset_utils import get_training_generator_matrix
 import numpy as np
 
@@ -14,8 +14,8 @@ labels = y.argmax(axis=1)
 
 def get_model():
     model = load_classifier()
-    model.compile(loss=tensorflow.keras.losses.categorical_crossentropy,
-                optimizer=tensorflow.keras.optimizers.Adam(),
+    model.compile(loss=keras.losses.CategoricalCrossentropy(),
+                optimizer=keras.optimizers.Adam(),
                 metrics=['accuracy'])
     return model
 

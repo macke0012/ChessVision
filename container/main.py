@@ -12,7 +12,8 @@ import flask
 import numpy as np
 from cv2 import IMREAD_COLOR, imdecode
 from flask import current_app, make_response, request
-from tensorflow.keras.models import load_model
+from tensorflow import keras
+from keras.models import load_model
 
 from chessvision.chessvision import classify_raw
 from chessvision.model.u_net import get_unet_256

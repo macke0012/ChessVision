@@ -1,12 +1,13 @@
 import quilt
-from tensorflow.keras.preprocessing.image import ImageDataGenerator
+from tensorflow import keras
+from keras.preprocessing.image import ImageDataGenerator
 import numpy as np
 import cv2
 from collections import Counter
 from imblearn.under_sampling import NearMiss
 from imblearn.over_sampling import SMOTE
 from sklearn.utils import class_weight
-from tensorflow.keras.utils import to_categorical
+from keras.utils import to_categorical
 from sklearn.utils import shuffle
 
 pieces = quilt.load("gudbrandtandberg/chesspieces", hash="d28b23f6aa44126b23150d4108c1af7219f33fbbaa2f61b1c9152a9864f1c8dd")
@@ -27,8 +28,10 @@ valid_datagen = ImageDataGenerator(
     rescale=1./255,
 )
 
+
 def install_data():
     quilt.install("gudbrandtandberg/chesspieces", force=True)
+
 
 def get_data(node, N):
     X = np.zeros((N, 64, 64, 1))
@@ -57,10 +60,11 @@ def sample_data(X, y, sample):
         raise Exception("Sampler must be either 'under' under or 'over'")
 
     X = X.reshape((X.shape[0], 64*64))
-    X_sampled, y_sampled = sampler.fit_sample(X, y)
+    X_sampled, y_sampled = sampler.fit_resample(X, y)
     X_sampled = X_sampled.reshape((X_sampled.shape[0], 64, 64, 1))
     print('Resampled dataset shape: {}'.format(Counter(y_sampled)))
     return X_sampled, y_sampled
+
 
 def matrix(*, transform=False, sample=None, batch_size=32, return_filenames=False):
     def _matrix(node, paths):
@@ -70,6 +74,7 @@ def matrix(*, transform=False, sample=None, batch_size=32, return_filenames=Fals
         y = to_categorical(y)
         return X, y, filenames
     return _matrix
+
 
 def keras_generator(*, transform=False, sample=None, batch_size=32, return_filenames=False):
     def _keras_generator(node, paths):
@@ -98,21 +103,27 @@ def keras_generator(*, transform=False, sample=None, batch_size=32, return_filen
             return datagen.flow(X, y, batch_size=batch_size)
     return _keras_generator
 
+
 def get_training_generator_matrix(sample=None, batch_size=32, return_filenames=False):
     return pieces["training"](asa=matrix(transform=True, sample=sample, batch_size=batch_size, return_filenames=return_filenames))
+
 
 def get_training_generator(sample=None, batch_size=32, return_filenames=False):
     return pieces["training"](asa=keras_generator(transform=True, sample=sample, batch_size=batch_size, return_filenames=return_filenames))
 
+
 def get_validation_generator_matrix(batch_size=32, return_filenames=False):
     return pieces["validation"](asa=matrix(transform=False, sample=None, batch_size=batch_size, return_filenames=return_filenames))
+
 
 def get_validation_generator(batch_size=32, return_filenames=False):
     return pieces["validation"](asa=keras_generator(transform=False, sample=None, batch_size=batch_size, return_filenames=return_filenames))
 
+
 def labels_only(node, paths):
     _, y, _ = get_data(node, len(paths))
     return y
+
 
 def get_class_weights():
     print("Computing class weights")

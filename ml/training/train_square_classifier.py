@@ -1,5 +1,5 @@
-import tensorflow.keras
-from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau, ModelCheckpoint
+from tensorflow import keras
+from keras.callbacks import EarlyStopping, ReduceLROnPlateau, ModelCheckpoint
 import numpy as np
 import time
 import argparse
@@ -9,16 +9,17 @@ import chessvision.cv_globals as cv_globals
 import datetime
 from dataset_utils import get_validation_generator, get_training_generator, inverse_labels, get_class_weights, install_data
 import wandb
-from wandb.keras import WandbCallback
+from wandb.integration.keras import WandbMetricsLogger, WandbModelCheckpoint
 
-run = wandb.init(project="ChessVision", entity="dnardbug", mode="online") # disabled / online / offline
+wandb.init(project="ChessVision", entity="dnardbug", mode="online")  # disabled / online / offline
+
 
 def predict_and_log_misclassifications(split):
     if split == "validation":
         valid_generator, filenames = get_validation_generator(batch_size=args.batch_size, return_filenames=True)
     elif split == "train":
         valid_generator, filenames = get_training_generator(sample=None, batch_size=args.batch_size, return_filenames=True)
-    
+
     ## Predict all validation examples
     test_table = wandb.Table(columns=["image", "prediction", "true_label", "filename"])
     num_batches = len(valid_generator)
@@ -26,7 +27,7 @@ def predict_and_log_misclassifications(split):
     for batch in range(num_batches):
         X, y = valid_generator[batch]
         predictions = model.predict(X)
-        
+
         predictions = np.argmax(predictions, axis=1)
         true_labels = np.argmax(y, axis=1)
 
@@ -41,12 +42,13 @@ def predict_and_log_misclassifications(split):
     print("Logging table")
     test_data_at = wandb.Artifact(f"misclassified_{split}_predictions", type="predictions")
     test_data_at.add(test_table, "predictions")
-    run.log_artifact(test_data_at)
+    wandb.run.log_artifact(test_data_at)
+
 
 if __name__ == "__main__":
 
     print("Running training job for the square classifier...")
-    
+
     parser = argparse.ArgumentParser(
         description='Train the ChessVision square extractor')
     parser.add_argument('--epochs', type=int, default=100,
@@ -60,7 +62,7 @@ if __name__ == "__main__":
     parser.add_argument('--batch_size', type=int, default=32,
                         help='batch size to use for training')
     args = parser.parse_args()
-    
+
     date = datetime.datetime.now().strftime("%m-%d-%Y-%H-%M")
     os.mkdir(os.path.join(cv_globals.classifier_weights_dir, date), 0o777)
     weight_filename = cv_globals.square_weights_train.format(date)
@@ -83,34 +85,33 @@ if __name__ == "__main__":
     print("Training on {} samples".format(N_train*args.batch_size))
     print("Validating on {} samples".format(N_valid*args.batch_size))
 
-    model.compile(loss=tensorflow.keras.losses.categorical_crossentropy,
-                  optimizer=tensorflow.keras.optimizers.Adam(),
+    model.compile(loss=keras.losses.CategoricalCrossentropy(),
+                  optimizer=keras.optimizers.Adam(),
                   metrics=['accuracy'])
 
     callbacks = [EarlyStopping(monitor='val_loss',
                                patience=10,
                                verbose=1,
                                min_delta=1e-4),
-                 ReduceLROnPlateau(monitor='val_loss',
-                                   factor=0.1,
-                                   patience=5,
-                                   verbose=1,
-                                   min_delta=1e-4),
-                 ModelCheckpoint(monitor='val_loss',
-                                 filepath=weight_filename,
-                                 save_best_only=True,
-                                 save_weights_only=False),
-                 WandbCallback()]
+                  ReduceLROnPlateau(monitor='val_loss',
+                                    factor=0.1,
+                                    patience=5,
+                                    verbose=1,
+                                    min_delta=1e-4),
+                  ModelCheckpoint(monitor='val_loss',
+                                  filepath=weight_filename,
+                                  save_best_only=True,
+                                  save_weights_only=False),
+                  WandbMetricsLogger(),
+                  WandbModelCheckpoint(filepath=weight_filename, save_best_only=True)]
 
     start = time.time()
-    history = model.fit(x=train_generator,
-              steps_per_epoch=N_train,
+    history = model.fit(train_generator,
               epochs=args.epochs,
               class_weight=class_weights,
               verbose=1,
               callbacks=callbacks,
-              validation_data=valid_generator,
-              validation_steps=N_valid)
+              validation_data=valid_generator)
     duration = time.time() - start
     print("Training the square classifier took {} minutes and {} seconds".format(int(np.floor(duration / 60)), int(np.round(duration % 60))))
 
@@ -123,4 +124,3 @@ if __name__ == "__main__":
     # classifier = load_classifier(weights="")
     # test_data_gen = get_test_generator()
     # results = run_tests(test_data_gen, extractor, classifier)
-    

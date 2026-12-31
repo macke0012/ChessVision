@@ -1,8 +1,10 @@
-from tensorflow.keras.models import Sequential, load_model
-from tensorflow.keras.layers import Dense, Dropout, Flatten, Conv2D, AveragePooling2D, MaxPooling2D, BatchNormalization
+from tensorflow import keras
+from keras.models import Sequential, load_model
+from keras.layers import Dense, Dropout, Flatten, Conv2D, AveragePooling2D, MaxPooling2D, BatchNormalization
 
 input_shape = (64, 64, 1)
 num_classes = 13
+
 
 def load_classifier(weights=None):
     print("Loading square model..")
@@ -12,6 +14,7 @@ def load_classifier(weights=None):
         model = build_square_classifier()
     print("\rLoading square model.. DONE")
     return model
+
 
 def build_square_classifier(dense_1_size=128, dense_2_size=30):
     model = Sequential()
