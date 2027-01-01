@@ -4,7 +4,7 @@ import Carbon.HIToolbox
 /// Menu-bar app: captures the screen 10x a second, sends it to the local board API and draws
 /// pins, attacked pieces, forks and mates over the board it finds.
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation {
     static let interval: TimeInterval = 0.06   // ~16 updates a second for snappier move detection
     static let regionMargin: CGFloat = 0.05
 
@@ -42,7 +42,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var retryAfter = Date.distantPast
 
     // hover tracker
-    private var hoverTimer: Timer?
     private var hoverKey: String?          // "<fen> <square>" currently shown or being fetched
     private var dragSquare: String?        // piece square where the mouse button went down
     private var hoverTask: Task<Void, Never>?
@@ -85,9 +84,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setUpMenu()
         registerHotKeys()
         loop = Task { await run() }
-        hoverTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.updateHover() }
-        }
     }
 
     // MARK: - Hover tracker
@@ -95,19 +91,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Follows the mouse (no permission needed for its position). Over a piece, or while dragging
     /// one, shows how safe each square it can move to is. Over the square where a gambit is shown,
     /// the status strip rates that gambit instead.
-    private func updateHover() {
-        guard enabled, options.showMoveSafety || options.showGambits, let view = overlayView, let window = overlayWindow else {
+    private func updateHover(at point: CGPoint?, buttonDown: Bool) {
+        guard enabled, options.showMoveSafety || options.showGambits, let view = overlayView else {
             clearHover()
             return
         }
-        let buttonDown = NSEvent.pressedMouseButtons & 1 != 0
         if !buttonDown { dragSquare = nil }
         // while a piece is being dragged its square looks empty on screen: keep showing its moves
-        if buttonDown, dragSquare != nil, view.hover != nil { return }
+        if buttonDown, options.showMoveSafety, dragSquare != nil { return }
 
-        guard let state = view.state, let fen = state.analysis.fen else { clearHover(); return }
-        let point = view.convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
-        let pieces = pieceMap(fen)
+        guard let point, let state = view.state, let fen = state.analysis.fen else { clearHover(); return }
         var square = OverlayDrawing.square(at: point, in: state.boardRect, flip: state.flip)
         let gambitStatus: StatusLine? = {
             guard !buttonDown, options.showGambits, let g = options.openingHint?.gambit, square == g.move.to,
@@ -117,7 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }()
         if view.gambitStatus != gambitStatus { view.gambitStatus = gambitStatus }
         if gambitStatus != nil || !options.showMoveSafety { clearMoveHover(); return }
-        if let s = square, pieces[s] == nil { square = nil }
+        if let s = square, pieceMap(fen)[s] == nil { square = nil }
         if buttonDown, dragSquare == nil { dragSquare = square }
         guard let square else { clearHover(); return }
 
@@ -132,11 +125,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         hoverKey = key
         hoverTask?.cancel()
-        let board = state.boardRect, flip = state.flip
+        view.hover = nil
         hoverTask = Task { [weak self] in
             guard let self, let safety = try? await self.api.moves(fen: fen, square: square),
                   !Task.isCancelled, self.hoverKey == key else { return }
-            self.overlayView?.hover = HoverState(fen: fen, boardRect: board, flip: flip, safety: safety)
+            let current = self.overlayView?.state ?? state
+            self.overlayView?.hover = HoverState(fen: fen, boardRect: current.boardRect, flip: current.flip, safety: safety)
         }
     }
 
@@ -159,9 +153,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Task { [weak self] in
             guard let self else { return }
             let report = try? await self.api.gambits(fen: fen, turn: turn)
-            if self.gambitFetchFEN == fen { self.gambitFetchFEN = nil }
+            guard self.gambitFetchFEN == fen else { return }
+            self.gambitFetchFEN = nil
             // a failure is cached too, so a missing engine isn't asked again every frame
             self.gambitReport = (fen, report ?? GambitReport(state: "request failed", gambits: nil, settings: nil))
+            self.overlayView?.refreshHover()
         }
     }
 
@@ -180,6 +176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } ?? NSScreen.main
         guard let screen else { return }
         let (window, view) = makeOverlayWindow(for: screen)
+        view.onHover = { [weak self] point, down in self?.updateHover(at: point, buttonDown: down) }
         view.options = options
         overlayWindow = window
         overlayView = view
@@ -208,15 +205,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         turnItem.target = self
         turnItem.keyEquivalentModifierMask = [.control, .option]
         menu.addItem(turnItem)
-        let flipItem = NSMenuItem(title: "Board orientation", action: nil, keyEquivalent: "")
-        let flipMenu = NSMenu()
-        for (title, mode) in [("Automatic (from where the pieces stand)", "auto"), ("White at bottom", "white"), ("Black at bottom", "black")] {
-            let item = toggle(title, #selector(setFlipMode(_:)), "")
-            item.representedObject = mode
-            flipMenu.addItem(item)
-        }
-        flipItem.submenu = flipMenu
-        menu.addItem(flipItem)
+        menu.addItem(orientationItem)
 
         let show = NSMenu(title: "Show")
         menu.addItem(withTitle: show.title, action: nil, keyEquivalent: "").submenu = show
@@ -268,6 +257,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         statusItem.menu = menu
     }
+
+    private(set) lazy var orientationItem: NSMenuItem = {
+        let flipItem = NSMenuItem(title: "Board orientation: Automatic", action: nil, keyEquivalent: "")
+        let flipMenu = NSMenu()
+        flipMenu.addItem(toggle("Cycle orientation", #selector(cycleFlipMode), "f", modifiers: [.control, .option]))
+        flipMenu.addItem(.separator())
+        for (title, mode) in [("Automatic (from where the pieces stand)", "auto"), ("White at bottom", "white"), ("Black at bottom", "black")] {
+            let item = toggle(title, #selector(setFlipMode(_:)), "")
+            item.state = mode == flipMode ? .on : .off
+            item.representedObject = mode
+            flipMenu.addItem(item)
+        }
+        flipItem.submenu = flipMenu
+        return flipItem
+    }()
 
     private func setUpEngineStrengthMenu() {
         let menu = NSMenu(title: "Engine move strength")
@@ -359,6 +363,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             (8, kVK_ANSI_1),  // Control+Option+1/2/3: Openings, Analyse, Quiet
             (9, kVK_ANSI_2),
             (10, kVK_ANSI_3),
+            (11, kVK_ANSI_F),  // Control+Option+F: cycle board orientation
         ]
         for (id, keyCode) in bindings {
             var ref: EventHotKeyRef?
@@ -379,7 +384,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func handleHotKey(_ id: UInt32) {
+    func handleHotKey(_ id: UInt32) {
         switch id {
         case 1: toggleEnabled()
         case 2: toggle(\.showBestMove, name: "Engine move")
@@ -388,6 +393,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case 5: toggle(\.showMoveReview, name: "Move review")
         case 6: toggle(\.showGambits, name: "Gambits")
         case 7: cycleTurnMode()
+        case 11: cycleFlipMode()
         case 8, 9, 10: applyMode(OverlayMode.allCases[Int(id) - 8])
         default: break
         }
@@ -415,8 +421,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         engineStrengthItem.title = options.bestMoveElo.map { "Engine move strength · \($0) Elo" } ?? "Engine move strength · Full"
         copyLineItem.isHidden = options.opening == nil
         copyLineItem.toolTip = options.opening?.line(for: shownFEN)?.notation
-        fenMenuItem.title = shownFEN.map { "Copy FEN: \($0)" } ?? "Copy FEN (no position yet)"
-        fenMenuItem.isEnabled = shownFEN != nil
+        let unavailable = shownFEN == nil ? "no position yet" : "set side to move with ⌃⌥T"
+        fenMenuItem.title = lastAnalysis?.clipboardFEN.map { "Copy FEN: \($0)" } ?? "Copy FEN (\(unavailable))"
         let turnSource = turnMode == "auto" ? lastAnalysis?.turn.map { " (\($0.capitalized) \(lastAnalysis?.turnSource ?? ""))" } ?? " (unknown)" : ""
         turnItem.title = "Side to move: \(turnModeTitle(turnMode))\(turnSource)"
 
@@ -442,7 +448,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 case let .manual(name): item.state = key == name ? .on : .off
                 }
             case #selector(toggleEnabled): item.state = enabled ? .on : .off
-            case #selector(setFlipMode(_:)): item.state = (item.representedObject as? String) == flipMode ? .on : .off
             case #selector(selectMode(_:)): item.state = (item.representedObject as? String) == mode?.rawValue ? .on : .off
             case #selector(toggleOption(_:)):
                 if let key = item.representedObject as? WritableKeyPath<OverlayOptions, Bool> {
@@ -537,8 +542,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func setFlipMode(_ sender: NSMenuItem) {
-        flipMode = (sender.representedObject as? String) ?? "auto"
+        if let mode = sender.representedObject as? String { applyFlipMode(mode) }
+    }
+
+    @objc private func cycleFlipMode() {
+        applyFlipMode(nextTurnMode(flipMode))
+    }
+
+    private func applyFlipMode(_ mode: String) {
+        flipMode = mode
+        for item in orientationItem.submenu?.items ?? [] where item.representedObject != nil {
+            item.state = item.representedObject as? String == mode ? .on : .off
+        }
+        let label = mode == "auto" ? "Automatic" : "\(mode.capitalized) at bottom"
+        orientationItem.title = "Board orientation: \(label)"
         clearOverlay()
+        announce(orientationItem.title)
     }
 
     @objc private func cycleTurnMode() {
@@ -634,10 +653,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         options.bestMoveElo = value > 0 ? value : nil
         UserDefaults.standard.set(value, forKey: "bestMoveElo")
     }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        menuItem !== fenMenuItem || lastAnalysis?.clipboardFEN != nil
+    }
+
     @objc private func copyFEN() {
-        guard let fen = shownFEN else { return }
+        guard let fen = lastAnalysis?.clipboardFEN else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString("\(fen) w - - 0 1", forType: .string)
+        NSPasteboard.general.setString(fen, forType: .string)
     }
 
     // A user action is the only place that may request access or resume a failed capture.
@@ -811,6 +835,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         anchor = BoardAnchor()
         lastConfirmed = .distantPast
         overlayView?.state = nil
+        if !enabled || permissionMissing { dragSquare = nil }
         if dragSquare == nil { clearHover() }  // keep a dragged piece's squares until it's dropped
         candidateFEN = nil
         shownFEN = nil

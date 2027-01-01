@@ -88,10 +88,10 @@ enum OverlayDrawing {
 
     /// Hover tracker: tint every square the piece can move to, with a ✓ (safe), = (equal trade) or
     /// ✕ (loses material) glyph in the dot (or beside the ring on captures) and the material change.
-    static func drawHover(_ hover: HoverState) {
+    static func drawHover(_ hover: HoverState, increaseContrast: Bool = false) {
         let board = hover.boardRect
         let cell = board.width / 8
-        let line = max(2, cell * 0.05)
+        let line = max(2, cell * 0.05) * (increaseContrast ? 1.6 : 1)
         func rect(_ square: String) -> CGRect? { squareRect(square, in: board, flip: hover.flip) }
 
         if let from = rect(hover.safety.square) {
@@ -116,8 +116,8 @@ enum OverlayDrawing {
             let capture = option.san.contains("x")
             if capture {   // ring around the piece being taken; the glyph goes in the corner label
                 let ring = NSBezierPath(ovalIn: r.insetBy(dx: cell * 0.07, dy: cell * 0.07))
-                ring.lineWidth = cell * 0.08
-                color.withAlphaComponent(0.85).setStroke()
+                ring.lineWidth = cell * (increaseContrast ? 0.12 : 0.08)
+                color.withAlphaComponent(increaseContrast ? 1 : 0.85).setStroke()
                 ring.stroke()
             } else {
                 let d = max(size * 1.4, cell * 0.34)
@@ -143,11 +143,11 @@ enum OverlayDrawing {
     }
 
     static func draw(_ state: OverlayState, options: OverlayOptions, hover: MoveSafety? = nil, gambit: StatusLine? = nil,
-                     anim: Animation = Animation()) {
+                     anim: Animation = Animation(), increaseContrast: Bool = false) {
         let board = state.boardRect
         let a = state.analysis
         let cell = board.width / 8
-        let line = max(2, cell * 0.043)
+        let line = max(2, cell * 0.043) * (increaseContrast ? 1.6 : 1)
         let labelSize = min(16, max(minTextSize, cell * 0.16))
         let chipHeight = labelSize * 1.5
         func rect(_ square: String) -> CGRect? { squareRect(square, in: board, flip: state.flip) }
@@ -155,7 +155,7 @@ enum OverlayDrawing {
         let suggestion = Suggestion.pick(state, options: options)
 
         NSGraphicsContext.saveGraphicsState()
-        if anim.boardAlpha * anim.dim < 1 {
+        if !increaseContrast && anim.boardAlpha * anim.dim < 1 {
             NSGraphicsContext.current?.cgContext.setAlpha(anim.boardAlpha * anim.dim)
         }
 
@@ -201,7 +201,7 @@ enum OverlayDrawing {
                 for attacker in piece.attackers {
                     guard let from = rect(attacker) else { continue }
                     arrow(from: center(from), to: center(target), stopShort: cell * 0.42, width: line * 0.6,
-                          color: color.withAlphaComponent(0.6), dashed: true)
+                          color: color.withAlphaComponent(increaseContrast ? 1 : 0.6), dashed: true)
                 }
             }
             let ring = NSBezierPath(roundedRect: target.insetBy(dx: line, dy: line), xRadius: cell * 0.12, yRadius: cell * 0.12)
@@ -224,7 +224,7 @@ enum OverlayDrawing {
                 path.lineWidth = line
                 path.lineCapStyle = .round
                 path.setLineDash([cell * 0.16, cell * 0.10], count: 2, phase: 0)
-                pin.withAlphaComponent(0.75).setStroke()
+                pin.withAlphaComponent(increaseContrast ? 1 : 0.75).setStroke()
                 path.stroke()
 
                 let circle = NSBezierPath(ovalIn: pinned.insetBy(dx: cell * 0.06, dy: cell * 0.06))
@@ -241,7 +241,7 @@ enum OverlayDrawing {
             for t in a.threats ?? [] {
                 guard let from = rect(t.from), let to = rect(t.to) else { continue }
                 arrow(from: center(from), to: center(to), stopShort: cell * 0.30, width: line * 0.9,
-                      color: danger.withAlphaComponent(0.85), dashed: true)
+                      color: danger.withAlphaComponent(increaseContrast ? 1 : 0.85), dashed: true)
                 let text = "THREAT M\(t.n)"
                 labels.append { label(text, at: CGPoint(x: to.minX + line, y: to.maxY - chipHeight - line), size: labelSize,
                                       color: danger, textColor: .black) }
@@ -256,11 +256,11 @@ enum OverlayDrawing {
                 guard let from = rect(f.from), let to = rect(f.to) else { continue }
                 let color = isThreat ? danger : canWin
                 arrow(from: center(from), to: center(to), stopShort: cell * 0.30, width: line * 0.9,
-                      color: color.withAlphaComponent(0.85), dashed: true)
+                      color: color.withAlphaComponent(increaseContrast ? 1 : 0.85), dashed: true)
                 for target in f.targets {
                     guard let t = rect(target) else { continue }
                     arrow(from: center(to), to: center(t), stopShort: cell * 0.36, width: line * 0.5,
-                          color: color.withAlphaComponent(0.55), dashed: true)
+                          color: color.withAlphaComponent(increaseContrast ? 1 : 0.55), dashed: true)
                 }
                 let side = a.turn == nil ? (f.side == "white" ? "W " : "B ") : ""
                 let text = isThreat ? "THREAT FORK" : "\(side)FORK +\(f.gain)"
@@ -275,7 +275,7 @@ enum OverlayDrawing {
             for m in a.mates ?? [] where !(suggestion?.source == .mate && suggestion?.from == m.from && suggestion?.to == m.to) {
                 guard let from = rect(m.from), let to = rect(m.to) else { continue }
                 arrow(from: center(from), to: center(to), stopShort: cell * 0.30, width: line * 0.9,
-                      color: Self.suggestion.withAlphaComponent(0.85), dashed: true)
+                      color: Self.suggestion.withAlphaComponent(increaseContrast ? 1 : 0.85), dashed: true)
                 let text = (a.turn == nil ? (m.side == "white" ? "W " : "B ") : "") + "M\(m.n)"
                 labels.append { label(text, at: CGPoint(x: to.maxX - pillWidth(text, size: labelSize) - line, y: to.minY + line),
                                       size: labelSize, color: Self.suggestion, textColor: .black) }
@@ -330,7 +330,7 @@ enum OverlayDrawing {
             let sameAsPrimary = suggestion?.from == gambit.move.from && suggestion?.to == gambit.move.to
             if !sameAsPrimary {
                 arrow(from: center(gFrom), to: center(gTo), stopShort: cell * 0.24, width: line * 1.0,
-                      color: gambitColor.withAlphaComponent(0.92), dashed: true, progress: sProg)
+                      color: gambitColor.withAlphaComponent(increaseContrast ? 1 : 0.92), dashed: true, progress: sProg)
             }
             let onBottom = suggestion?.to == gambit.move.to
             let y = onBottom ? gTo.maxY - chipHeight - line * 0.5 : gTo.minY + line * 0.5
@@ -379,8 +379,40 @@ enum OverlayDrawing {
             NSGraphicsContext.saveGraphicsState()
             if anim.boardAlpha < 1 { NSGraphicsContext.current?.cgContext.setAlpha(anim.boardAlpha) }
             drawStatus(status, board: board, maxWidth: board.width - stripReserve, line: line)
+            if status == gambit {
+                drawGambitCard(status, board: board, canvas: CGSize(width: state.canvasWidth, height: state.canvasHeight))
+            }
             NSGraphicsContext.restoreGraphicsState()
         }
+    }
+
+    static func gambitCardFrame(board: CGRect, canvas: CGSize, text: NSAttributedString) -> CGRect? {
+        // Leave the evaluation bar and its score pill visible between the board and card.
+        let gap = max(40, board.width / 8 * 0.55)
+        let right = canvas.width - board.maxX - gap, left = board.minX - gap
+        let onRight = right >= 240 || right >= left
+        let width = min(240, onRight ? right : left)
+        guard width >= 140 else { return nil }
+        let textSize = CGSize(width: width - 20, height: .greatestFiniteMagnitude)
+        let height = ceil(text.boundingRect(with: textSize, options: [.usesLineFragmentOrigin, .usesFontLeading]).height) + 20
+        guard height <= canvas.height else { return nil }
+        return CGRect(x: onRight ? board.maxX + gap : board.minX - gap - width,
+                      y: max(0, min(board.minY, canvas.height - height)), width: width, height: height)
+    }
+
+    private static func drawGambitCard(_ status: StatusLine, board: CGRect, canvas: CGSize) {
+        let text = NSMutableAttributedString(string: status.chip + "  " + status.text, attributes: [
+            .font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: gambitColor,
+        ])
+        if let detail = status.detail {
+            text.append(NSAttributedString(string: "\n" + detail, attributes: [
+                .font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.white,
+            ]))
+        }
+        guard let frame = gambitCardFrame(board: board, canvas: canvas, text: text) else { return }
+        NSColor(white: 0.09, alpha: 0.98).setFill()
+        NSBezierPath(roundedRect: frame, xRadius: 6, yRadius: 6).fill()
+        text.draw(with: frame.insetBy(dx: 10, dy: 10), options: [.usesLineFragmentOrigin, .usesFontLeading])
     }
 
     static func toneColor(_ tone: StatusLine.Tone) -> NSColor {
@@ -618,6 +650,9 @@ final class OverlayView: NSView {
 
     var state: OverlayState? {
         didSet {
+            if oldValue?.analysis.fen != state?.analysis.fen || oldValue?.boardRect != state?.boardRect || oldValue?.flip != state?.flip {
+                refreshHover()
+            }
             updateAnimations(wasNil: oldValue == nil)
             needsDisplay = true
         }
@@ -626,6 +661,10 @@ final class OverlayView: NSView {
     var gambitStatus: StatusLine? { didSet { needsDisplay = true } }  // mouse over the gambit's square
     var options = OverlayOptions() {
         didSet {
+            if oldValue.showMoveSafety != options.showMoveSafety || oldValue.showGambits != options.showGambits
+                || oldValue.openingHint?.gambit != options.openingHint?.gambit {
+                refreshHover()
+            }
             updateSuggestionAnimation()
             needsDisplay = true
         }
@@ -643,7 +682,47 @@ final class OverlayView: NSView {
 
     override var isFlipped: Bool { true }
 
-    deinit { animTimer?.invalidate() }
+    var onHover: ((CGPoint?, Bool) -> Void)?
+    private var pointerArea: NSTrackingArea?
+    private var globalMouseMonitor: Any?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let pointerArea { removeTrackingArea(pointerArea) }
+        let area = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeAlways, .mouseMoved,
+                                                         .mouseEnteredAndExited, .enabledDuringMouseDrag], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        pointerArea = area
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let globalMouseMonitor { NSEvent.removeMonitor(globalMouseMonitor) }
+        globalMouseMonitor = nil
+        guard window != nil else { return }
+        // Click-through boards belong to another application. Its mouse events bypass our tracking area.
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] _ in
+            self?.refreshHover()
+        }
+    }
+
+    func refreshHover() {
+        guard let window else { return }
+        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        onHover?(bounds.contains(point) ? point : nil, NSEvent.pressedMouseButtons & 1 != 0)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        onHover?(convert(event.locationInWindow, from: nil), NSEvent.pressedMouseButtons & 1 != 0)
+    }
+
+    override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+    override func mouseExited(with event: NSEvent) { onHover?(nil, NSEvent.pressedMouseButtons & 1 != 0) }
+
+    deinit {
+        if let globalMouseMonitor { NSEvent.removeMonitor(globalMouseMonitor) }
+        animTimer?.invalidate()
+    }
 
     private func updateAnimations(wasNil: Bool) {
         guard let state else {
@@ -751,11 +830,12 @@ final class OverlayView: NSView {
         // Reduce Motion: no fade, pulse, pop or slide, and the eval bar jumps to its value
         let anim = reduceMotion ? OverlayDrawing.Animation(dim: dim)
             : OverlayDrawing.Animation(boardAlpha: fade, reviewProgress: rev, suggestionProgress: sug, evalWin: displayedWin, dim: dim)
+        let increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         if let state {
             OverlayDrawing.draw(state, options: options, hover: hovering ? hover?.safety : nil,
-                                gambit: options.showGambits ? gambitStatus : nil, anim: anim)
+                                gambit: options.showGambits ? gambitStatus : nil, anim: anim, increaseContrast: increaseContrast)
         }
-        if let hover, options.showMoveSafety { OverlayDrawing.drawHover(hover) }
+        if let hover, options.showMoveSafety { OverlayDrawing.drawHover(hover, increaseContrast: increaseContrast) }
     }
 }
 
@@ -764,6 +844,7 @@ func makeOverlayWindow(for screen: NSScreen) -> (NSWindow, OverlayView) {
     window.isOpaque = false
     window.backgroundColor = .clear
     window.hasShadow = false
+    window.acceptsMouseMovedEvents = true
     window.ignoresMouseEvents = true
     window.level = .statusBar
     window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
