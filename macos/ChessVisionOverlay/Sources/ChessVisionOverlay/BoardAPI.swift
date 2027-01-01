@@ -59,7 +59,7 @@ struct Analysis: Decodable {
         let loss: Double?   // pawns the next-best move gives away
 
         var text: String {
-            if let mate { return mate == 0 ? "#" : "M\(abs(mate))" }
+            if let mate { return mate == 0 ? ((win ?? 0) >= 0 ? "White wins" : "Black wins") : "M\(abs(mate))" }
             if let cp { return String(format: "%+.1f", Double(cp) / 100) }
             return ""
         }
@@ -124,6 +124,57 @@ struct MoveSafety: Decodable {
     let note: String?
 }
 
+/// Response of `GET /gambits`: every gambit for the side to move, ranked best to worst by Stockfish.
+struct GambitReport: Decodable {
+    struct Score: Decodable { let text: String }
+    struct Reason: Decodable {
+        let kind: String
+        let short: String
+        let text: String
+        let engine: Bool   // false = a general principle the engine did not check
+    }
+    struct Gambit: Decodable {
+        let rank: Int
+        let san: String
+        let uci: String
+        let name: String?
+        let eval: Score
+        let verdict: String
+        let depth: Int
+        let vsBest: Double
+        let line: [String]
+        let reasons: [Reason]
+        let why: String
+    }
+    struct Settings: Decodable { let strength: String }
+
+    let state: String
+    let gambits: [Gambit]?
+    let settings: Settings?
+
+    static func decode(_ data: Data) throws -> GambitReport {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(GambitReport.self, from: data)
+    }
+
+    /// The gambit a board move (from + to squares) plays, if the engine rated it.
+    func gambit(from: String, to: String) -> Gambit? {
+        gambits?.first { $0.uci.hasPrefix(from + to) }
+    }
+
+    /// Every gambit in full, best first, for the menu list.
+    func detailLines() -> [String] {
+        let strength = settings?.strength.components(separatedBy: " (").first ?? "full"
+        return (gambits ?? []).flatMap { g in
+            ["⚡ #\(g.rank): \(g.san) \(g.name ?? "off-book") · \(g.eval.text) \(g.verdict) · "
+                + String(format: "costs %.2f vs best", g.vsBest) + " · depth \(g.depth), \(strength) strength",
+             "    Line: \(g.line.joined(separator: " "))"]
+                + g.reasons.map { "    • \($0.text)" }
+        }
+    }
+}
+
 /// Piece placement of a FEN as square name -> piece letter.
 func pieceMap(_ fen: String) -> [String: Character] {
     var map: [String: Character] = [:]
@@ -182,6 +233,21 @@ final class BoardAPI {
             throw APIError.badStatus(status, String(data: data, encoding: .utf8) ?? "")
         }
         return try JSONDecoder().decode(MoveSafety.self, from: data)
+    }
+
+    /// Ranks every gambit in the position (one Stockfish search per candidate, so up to a few seconds).
+    func gambits(fen: String, turn: String?, depth: Int = 12) async throws -> GambitReport {
+        var components = URLComponents(url: baseURL.appendingPathComponent("gambits"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [URLQueryItem(name: "fen", value: fen), URLQueryItem(name: "depth", value: String(depth))]
+            + (turn.map { [URLQueryItem(name: "turn", value: $0)] } ?? [])
+        var request = URLRequest(url: components.url!)
+        request.timeoutInterval = 30
+        let (data, response) = try await session.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            throw APIError.badStatus(status, String(data: data, encoding: .utf8) ?? "")
+        }
+        return try GambitReport.decode(data)
     }
 
     /// flip: "auto", "0" (White at the bottom) or "1" (Black at the bottom); turn: "auto", "white" or "black"

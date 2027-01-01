@@ -7,10 +7,11 @@ struct OverlayOptions {
     var showAttackerArrows = true
     var showMates = true         // forced mates in 1 or 2 for the side to move
     var showThreats = true       // mates the opponent threatens if it were their move
-    var showTurn = true          // "White to move" label above the board
+    var showTurn = true          // "White to move" in the status strip when nothing else needs saying
     var showMoveSafety = true    // rate the squares a hovered piece can move to
     var showForks = true         // forks for the side to move, and the opponent's fork threats
     var showEvalBar = true       // Stockfish evaluation beside the board
+    var showOpeningMove = true   // the book move of the opening guide
     var showBestMove = false
     var bestMoveElo: Int? = 800
     var showBrilliant = false    // highlight Chess.com-style sacrifices with "!!" (quiet on normal moves)
@@ -42,24 +43,25 @@ struct OverlayState {
 
 /// Draws the annotations over a board. Expects a flipped (top-left origin) graphics context,
 /// which both the overlay view and the --render test provide.
+///
+/// Five hues, each always paired with a shape or a word so nothing is told by colour alone:
+/// cyan = your suggested move (solid arrow + BOOK/ENGINE/!!/M1 chip), amber = gambit (dashed + ⚡)
+/// or equal trade (=), red = danger to you (ring + CHECK/!/THREAT chip), blue = piece you can win
+/// (ring + "+N"), purple = pin (dashed + PIN). Hover dots: green ✓, amber =, red ✕.
 enum OverlayDrawing {
-    static let openingColor = NSColor(srgbRed: 1, green: 0.83, blue: 0.27, alpha: 1)
-    static let best = NSColor(srgbRed: 0.19, green: 0.91, blue: 0.98, alpha: 1)
-    static let brilliant = NSColor(srgbRed: 0.10, green: 0.67, blue: 0.64, alpha: 1)
-    static let gambitColor = NSColor(srgbRed: 1.0, green: 0.62, blue: 0.12, alpha: 1)
-    static let great = NSColor(srgbRed: 0.36, green: 0.55, blue: 0.78, alpha: 1)
-    static let goodMove = NSColor(srgbRed: 0.44, green: 0.72, blue: 0.28, alpha: 1)
-    static let inaccuracy = NSColor(srgbRed: 0.96, green: 0.76, blue: 0.24, alpha: 1)
-    static let mistake = NSColor(srgbRed: 0.92, green: 0.55, blue: 0.16, alpha: 1)
-    static let blunderMove = NSColor(srgbRed: 0.85, green: 0.20, blue: 0.19, alpha: 1)
-    static let threatened = NSColor(calibratedRed: 0.93, green: 0.16, blue: 0.16, alpha: 0.95)  // in danger / your piece
-    static let canWin = NSColor(calibratedRed: 0.10, green: 0.55, blue: 0.95, alpha: 0.95)      // opponent piece you can win
-    static let defended = NSColor(calibratedRed: 1.0, green: 0.62, blue: 0.0, alpha: 0.95)
-    static let pin = NSColor(calibratedRed: 0.58, green: 0.25, blue: 0.95, alpha: 0.95)
-    static let mate = NSColor(calibratedRed: 0.10, green: 0.78, blue: 0.30, alpha: 0.95)
-    static let threat = NSColor(calibratedRed: 0.80, green: 0.05, blue: 0.20, alpha: 0.95)
-    static let fork = NSColor(calibratedRed: 0.91, green: 0.21, blue: 0.56, alpha: 0.95)
-    static let critical = NSColor(calibratedRed: 1.0, green: 0.42, blue: 0.0, alpha: 0.95)
+    private static func srgb(_ hex: UInt32) -> NSColor {
+        NSColor(srgbRed: CGFloat(hex >> 16 & 0xFF) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255,
+                blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
+    }
+    static let suggestion = srgb(0x38D9F0)
+    static let gambitColor = srgb(0xFFB020)
+    static let danger = srgb(0xFF4D4D)
+    static let canWin = srgb(0x5AA9FF)
+    static let pin = srgb(0xA66BFF)
+    static let safe = srgb(0x3DDC84)
+    static let trade = gambitColor   // always with "="
+    static let blunder = danger      // always with "✕"
+    static let minTextSize: CGFloat = 11
 
     static func squareRect(_ name: String, in board: CGRect, flip: Bool) -> CGRect? {
         let chars = Array(name.unicodeScalars)
@@ -73,10 +75,6 @@ enum OverlayDrawing {
         return CGRect(x: board.minX + CGFloat(col) * w, y: board.minY + CGFloat(row) * h, width: w, height: h)
     }
 
-    static let safe = NSColor(calibratedRed: 0.15, green: 0.75, blue: 0.30, alpha: 1)
-    static let trade = NSColor(calibratedRed: 0.97, green: 0.78, blue: 0.10, alpha: 1)
-    static let blunder = NSColor(calibratedRed: 0.93, green: 0.16, blue: 0.16, alpha: 1)
-
     /// Square under a point, or nil outside the board.
     static func square(at point: CGPoint, in board: CGRect, flip: Bool) -> String? {
         guard board.contains(point) else { return nil }
@@ -88,8 +86,8 @@ enum OverlayDrawing {
         return "\(Character(letter))\(rank + 1)"
     }
 
-    /// Hover tracker: tint every square the piece can move to (green safe, yellow equal trade,
-    /// red loses material), with a dot (or a ring on captures) and the material change.
+    /// Hover tracker: tint every square the piece can move to, with a ✓ (safe), = (equal trade) or
+    /// ✕ (loses material) glyph in the dot (or beside the ring on captures) and the material change.
     static func drawHover(_ hover: HoverState) {
         let board = hover.boardRect
         let cell = board.width / 8
@@ -105,30 +103,32 @@ enum OverlayDrawing {
         var labels: [() -> Void] = []
         for option in hover.safety.moves {
             guard let r = rect(option.to) else { continue }
-            let color: NSColor
+            let color: NSColor, glyph: String
             switch option.kind {
-            case "blunder": color = blunder
-            case "trade": color = trade
-            default: color = safe   // safe, wins, mate
+            case "blunder": color = blunder; glyph = "✕"
+            case "trade": color = trade; glyph = "="
+            default: color = safe; glyph = "✓"   // safe, wins, mate
             }
             color.withAlphaComponent(0.30).setFill()
             NSBezierPath(rect: r).fill()
-            if option.san.contains("x") {   // capture: ring around the piece being taken
+            let number: String? = option.kind == "mate" ? "#" : option.delta != 0 ? String(format: "%+d", option.delta) : nil
+            let size = max(minTextSize, cell * 0.18)
+            let capture = option.san.contains("x")
+            if capture {   // ring around the piece being taken; the glyph goes in the corner label
                 let ring = NSBezierPath(ovalIn: r.insetBy(dx: cell * 0.07, dy: cell * 0.07))
                 ring.lineWidth = cell * 0.08
                 color.withAlphaComponent(0.85).setStroke()
                 ring.stroke()
             } else {
-                let d = cell * 0.30
-                color.withAlphaComponent(0.9).setFill()
-                NSBezierPath(ovalIn: CGRect(x: r.midX - d / 2, y: r.midY - d / 2, width: d, height: d)).fill()
+                let d = max(size * 1.4, cell * 0.34)
+                let dot = CGRect(x: r.midX - d / 2, y: r.midY - d / 2, width: d, height: d)
+                color.withAlphaComponent(0.95).setFill()
+                NSBezierPath(ovalIn: dot).fill()
+                centeredText(glyph, in: dot, size: d * 0.62, color: .black)
             }
-            let text: String? = option.kind == "mate" ? "#"
-                : option.delta != 0 ? String(format: "%+d", option.delta)
-                : option.kind == "trade" ? "=" : nil
-            if let text {
-                let size = max(9, cell * 0.18)
-                labels.append { label(text, at: CGPoint(x: r.maxX - size * 2.0 - line, y: r.maxY - size * 1.45 - line), size: size, color: color) }
+            if let text = capture ? [glyph, number].compactMap({ $0 }).joined(separator: " ") : number {
+                labels.append { label(text, at: CGPoint(x: r.maxX - pillWidth(text, size: size) - line, y: r.maxY - size * 1.45 - line),
+                                      size: size, color: color, textColor: .black) }
             }
         }
         labels.forEach { $0() }
@@ -139,54 +139,69 @@ enum OverlayDrawing {
         var reviewProgress: CGFloat = 1
         var suggestionProgress: CGFloat = 1
         var evalWin: Double? = nil
+        var dim: CGFloat = 1        // annotations fade to 35% while a piece is hovered
     }
 
-    static func draw(_ state: OverlayState, options: OverlayOptions, anim: Animation = Animation()) {
+    static func draw(_ state: OverlayState, options: OverlayOptions, hover: MoveSafety? = nil, gambit: StatusLine? = nil,
+                     anim: Animation = Animation()) {
         let board = state.boardRect
         let a = state.analysis
         let cell = board.width / 8
         let line = max(2, cell * 0.043)
-        let labelSize = min(16, max(9, cell * 0.16))
+        let labelSize = min(16, max(minTextSize, cell * 0.16))
+        let chipHeight = labelSize * 1.5
         func rect(_ square: String) -> CGRect? { squareRect(square, in: board, flip: state.flip) }
         var labels: [() -> Void] = []  // drawn last, so arrows never cover them
+        let suggestion = Suggestion.pick(state, options: options)
 
         NSGraphicsContext.saveGraphicsState()
-        if anim.boardAlpha < 1 {
-            NSGraphicsContext.current?.cgContext.setAlpha(anim.boardAlpha)
+        if anim.boardAlpha * anim.dim < 1 {
+            NSGraphicsContext.current?.cgContext.setAlpha(anim.boardAlpha * anim.dim)
         }
 
         if options.showEvalBar, let engine = state.engine, engine.state != "not installed" {
-            drawEvalBar(engine, displayWin: anim.evalWin, stale: state.engineStale, board: board, flip: state.flip, maxX: state.canvasWidth)
+            drawEvalBar(engine, displayWin: anim.evalWin, stale: state.engineStale, board: board, flip: state.flip,
+                        turn: a.turn, maxX: state.canvasWidth)
         }
 
-        // critical move (Stockfish): only one move keeps the evaluation. An orange frame around the
-        // board and a warning above its right corner; the move itself is not shown.
-        if options.showCritical, let engine = state.engine, !state.engineStale, engine.critical == true, let turn = a.turn {
+        // only move (Stockfish): a red frame around the board and ONLY MOVE above its right corner;
+        // the move itself is not shown.
+        let onlyMoveShown = options.showCritical && !state.engineStale && state.engine?.critical == true && a.turn != nil
+        var stripReserve: CGFloat = 0
+        if onlyMoveShown {
             let frame = NSBezierPath(roundedRect: board.insetBy(dx: -line * 0.5, dy: -line * 0.5), xRadius: cell * 0.05, yRadius: cell * 0.05)
             frame.lineWidth = line
-            critical.setStroke()
+            danger.setStroke()
             frame.stroke()
-            let text = "Critical · \(turn.capitalized)"
-            let size = max(10, cell * 0.2)
+            let text = "ONLY MOVE"
+            let size = max(minTextSize, cell * 0.18)
+            stripReserve = pillWidth(text, size: size) + 6
             let y = board.minY >= size * 1.8 ? board.minY - size * 1.7 : board.minY + line
-            labels.append { label(text, at: CGPoint(x: board.maxX - pillWidth(text, size: size), y: y), size: size, color: critical) }
+            labels.append { label(text, at: CGPoint(x: board.maxX - pillWidth(text, size: size), y: y), size: size,
+                                  color: danger, textColor: .black) }
         }
 
-        // attacked pieces. With the side to move known: its pieces in danger are threatened (red),
-        // the opponent's pieces in danger can be won (blue). Unknown: all red.
+        // attacked pieces. Yours in danger: red ring + CHECK or "!". The opponent's in danger: blue
+        // ring + "+N" (skipped when the suggested move already takes it). Defended: amber "=".
         for piece in a.attacked {
             let isDanger = piece.level == "danger"
             guard isDanger ? options.showDanger : options.showDefended, let target = rect(piece.square) else { continue }
             let pieceIsWhite = piece.piece.uppercased() == piece.piece
-            var color = defended
-            if isDanger {
-                if let turn = a.turn { color = (turn == "white") == pieceIsWhite ? threatened : canWin } else { color = threatened }
+            let mine = a.turn.map { ($0 == "white") == pieceIsWhite } ?? true
+            let color: NSColor, chip: String
+            if !isDanger {
+                color = trade; chip = "="
+            } else if mine {
+                color = danger; chip = piece.reason == "check" ? "CHECK" : "!"
+            } else {
+                if suggestion?.to == piece.square { continue }
+                color = canWin; chip = winGain(piece, fen: a.fen).map { "+\($0)" } ?? "+"
             }
             if isDanger && options.showAttackerArrows {
                 for attacker in piece.attackers {
                     guard let from = rect(attacker) else { continue }
-                    arrow(from: center(from), to: center(target), stopShort: cell * 0.42, width: line * 0.8,
-                          color: color.withAlphaComponent(0.6))
+                    arrow(from: center(from), to: center(target), stopShort: cell * 0.42, width: line * 0.6,
+                          color: color.withAlphaComponent(0.6), dashed: true)
                 }
             }
             let ring = NSBezierPath(roundedRect: target.insetBy(dx: line, dy: line), xRadius: cell * 0.12, yRadius: cell * 0.12)
@@ -195,6 +210,8 @@ enum OverlayDrawing {
             ring.lineWidth = line
             color.setStroke()
             ring.stroke()
+            labels.append { label(chip, at: CGPoint(x: target.minX + line * 0.5, y: target.maxY - chipHeight - line * 0.5),
+                                  size: labelSize, color: color, textColor: .black) }
         }
 
         // pins: dashed line pinner -> king through the pinned piece, dashed circle and a label
@@ -219,89 +236,74 @@ enum OverlayDrawing {
             }
         }
 
-        // opponent's mate threats: dashed arrow + label
+        // opponent's mate threats: dashed red arrow + THREAT chip
         if options.showThreats {
             for t in a.threats ?? [] {
                 guard let from = rect(t.from), let to = rect(t.to) else { continue }
-                arrow(from: center(from), to: center(to), stopShort: cell * 0.30, width: line * 1.1,
-                      color: threat.withAlphaComponent(0.85), dashed: true)
-                let text = t.n == 1 ? "THREAT #" : "THREAT M\(t.n)"
-                labels.append { label(text, at: CGPoint(x: to.minX + line, y: to.maxY - labelSize * 1.5 - line), size: labelSize, color: threat) }
+                arrow(from: center(from), to: center(to), stopShort: cell * 0.30, width: line * 0.9,
+                      color: danger.withAlphaComponent(0.85), dashed: true)
+                let text = "THREAT M\(t.n)"
+                labels.append { label(text, at: CGPoint(x: to.minX + line, y: to.maxY - chipHeight - line), size: labelSize,
+                                      color: danger, textColor: .black) }
             }
         }
 
-        // forks: an arrow to the forking square, thin dashed lines on to the pieces it hits, and
-        // "FORK +N" (N = material it should win). The opponent's forks (if it were their move) are
-        // dashed and labelled "THREAT FORK".
+        // forks: dashed lines to the forking square and on to the pieces it hits. Yours are blue
+        // ("FORK +N", material it should win); the opponent's (if it were their move) red "THREAT FORK".
         if options.showForks {
             let forks = (a.forks ?? []).map { ($0, false) } + (a.forkThreats ?? []).map { ($0, true) }
             for (f, isThreat) in forks {
                 guard let from = rect(f.from), let to = rect(f.to) else { continue }
-                arrow(from: center(from), to: center(to), stopShort: cell * 0.30, width: line * (isThreat ? 1.0 : 1.2),
-                      color: fork.withAlphaComponent(isThreat ? 0.8 : 0.95), dashed: isThreat)
+                let color = isThreat ? danger : canWin
+                arrow(from: center(from), to: center(to), stopShort: cell * 0.30, width: line * 0.9,
+                      color: color.withAlphaComponent(0.85), dashed: true)
                 for target in f.targets {
                     guard let t = rect(target) else { continue }
-                    arrow(from: center(to), to: center(t), stopShort: cell * 0.36, width: line * 0.6,
-                          color: fork.withAlphaComponent(0.55), dashed: true)
+                    arrow(from: center(to), to: center(t), stopShort: cell * 0.36, width: line * 0.5,
+                          color: color.withAlphaComponent(0.55), dashed: true)
                 }
                 let side = a.turn == nil ? (f.side == "white" ? "W " : "B ") : ""
                 let text = isThreat ? "THREAT FORK" : "\(side)FORK +\(f.gain)"
-                labels.append { label(text, at: CGPoint(x: to.minX + line, y: to.maxY - labelSize * 1.5 - line), size: labelSize, color: fork) }
+                labels.append { label(text, at: CGPoint(x: to.minX + line, y: to.maxY - chipHeight - line), size: labelSize,
+                                      color: color, textColor: .black) }
             }
         }
 
-        // forced mates for the side to move (both sides when it's unknown): solid green arrow + M1/M2
+        // forced mates other than the suggested one (both sides when the side to move is unknown):
+        // thin dashed cyan line + M1/M2 chip
         if options.showMates {
-            for m in a.mates ?? [] {
+            for m in a.mates ?? [] where !(suggestion?.source == .mate && suggestion?.from == m.from && suggestion?.to == m.to) {
                 guard let from = rect(m.from), let to = rect(m.to) else { continue }
-                arrow(from: center(from), to: center(to), stopShort: cell * 0.30, width: line * 1.4, color: mate)
-                let side = a.turn == nil ? (m.side == "white" ? "W " : "B ") : ""
-                labels.append { label("\(side)M\(m.n)", at: CGPoint(x: to.maxX - labelSize * 2.6 - line, y: to.minY + line), size: labelSize, color: mate) }
+                arrow(from: center(from), to: center(to), stopShort: cell * 0.30, width: line * 0.9,
+                      color: Self.suggestion.withAlphaComponent(0.85), dashed: true)
+                let text = (a.turn == nil ? (m.side == "white" ? "W " : "B ") : "") + "M\(m.n)"
+                labels.append { label(text, at: CGPoint(x: to.maxX - pillWidth(text, size: labelSize) - line, y: to.minY + line),
+                                      size: labelSize, color: Self.suggestion, textColor: .black) }
             }
         }
 
-        // A single status strip keeps the move name away from the pieces.
-        let manualGuide = a.fen.flatMap { options.opening?.guide(fen: $0, turn: a.turn) }
-        let autoHint = options.openingHint
-        let bookMove: Opening.Move? = {
-            if let move = autoHint?.move { return move }
-            if case let .next(move, _) = manualGuide { return move }
-            return nil
-        }()
-        let readyEngine = !state.engineStale && a.turn != nil && state.engine?.state == "ready" ? state.engine : nil
-        let brilliantMove = options.showBrilliant ? readyEngine?.brilliantMove : nil
-        let engineMove = options.showBestMove ? readyEngine?.bestMove : nil
-        let suggestion: (from: String, to: String, color: NSColor, engineLabel: String?, badge: String?, highlightSquares: Bool)?
-        if let move = bookMove {
-            suggestion = (move.from, move.to, openingColor, nil, nil, false)
-        } else if let move = brilliantMove {
-            suggestion = (move.from, move.to, brilliant, "!!  \(move.san) (\(move.from)→\(move.to))", "!!", true)
-        } else if let move = engineMove {
-            let eloTag = state.engine?.elo.map { " (\($0))" } ?? ""
-            suggestion = (move.from, move.to, best, "Best\(eloTag)  \(move.san)", nil, false)
-        } else {
-            suggestion = nil
-        }
+        // the suggested move: the only solid arrow, with a chip naming its source
         if let suggestion, let from = rect(suggestion.from), let to = rect(suggestion.to) {
+            let color = Self.suggestion
             let sProg = easeOutCubic(min(1, max(0, anim.suggestionProgress)))
-            if suggestion.highlightSquares {
+            if suggestion.source == .brilliant {
                 if sProg < 0.9 {
                     let expand = cell * 0.16 * sProg
                     for sqRect in [from, to] {
                         let pulse = NSBezierPath(roundedRect: sqRect.insetBy(dx: -expand, dy: -expand),
                                                  xRadius: cell * 0.14, yRadius: cell * 0.14)
                         pulse.lineWidth = max(1.5, line * (1.1 - 0.5 * sProg))
-                        suggestion.color.withAlphaComponent((1 - sProg) * 0.65).setStroke()
+                        color.withAlphaComponent((1 - sProg) * 0.65).setStroke()
                         pulse.stroke()
                     }
                 }
                 for sqRect in [from, to] {
                     let ring = NSBezierPath(roundedRect: sqRect.insetBy(dx: line * 0.7, dy: line * 0.7),
                                             xRadius: cell * 0.12, yRadius: cell * 0.12)
-                    suggestion.color.withAlphaComponent(0.16 * sProg).setFill()
+                    color.withAlphaComponent(0.16 * sProg).setFill()
                     ring.fill()
                     ring.lineWidth = line * 1.15
-                    suggestion.color.withAlphaComponent(0.95 * sProg).setStroke()
+                    color.withAlphaComponent(0.95 * sProg).setStroke()
                     ring.stroke()
                 }
             }
@@ -311,42 +313,38 @@ enum OverlayDrawing {
             shadow.shadowBlurRadius = line * 0.75
             shadow.shadowOffset = .zero
             shadow.set()
-            arrow(from: center(from), to: center(to), stopShort: cell * 0.19, width: line * 1.65,
-                  color: suggestion.color, progress: sProg)
+            arrow(from: center(from), to: center(to), stopShort: cell * 0.19, width: line * 1.65, color: color, progress: sProg)
             NSGraphicsContext.restoreGraphicsState()
-            if let badge = suggestion.badge {
-                let badgeScale = popScale(t: min(1, sProg / 0.85))
-                labels.append {
-                    label(badge, at: CGPoint(x: to.maxX - pillWidth(badge, size: labelSize) - line * 0.5, y: to.minY + line * 0.5),
-                          size: labelSize, color: suggestion.color, scale: badgeScale, alpha: sProg)
-                }
+            let chip = suggestion.chip
+            let chipScale = popScale(t: min(1, sProg / 0.85))
+            labels.append {
+                label(chip, at: CGPoint(x: to.maxX - pillWidth(chip, size: labelSize) - line * 0.5, y: to.minY + line * 0.5),
+                      size: labelSize, color: color, textColor: .black, scale: chipScale, alpha: sProg)
             }
         }
-        var gambitCallout: String?
-        if options.showGambits, let gambit = autoHint?.gambit,
+
+        // a gambit alternative: dashed amber arrow + ⚡ chip; the strip names it once
+        if options.showGambits, let gambit = options.openingHint?.gambit,
            let gFrom = rect(gambit.move.from), let gTo = rect(gambit.move.to) {
             let sProg = easeOutCubic(min(1, max(0, anim.suggestionProgress)))
             let sameAsPrimary = suggestion?.from == gambit.move.from && suggestion?.to == gambit.move.to
             if !sameAsPrimary {
-                arrow(from: center(gFrom), to: center(gTo), stopShort: cell * 0.24, width: line * 1.2,
+                arrow(from: center(gFrom), to: center(gTo), stopShort: cell * 0.24, width: line * 1.0,
                       color: gambitColor.withAlphaComponent(0.92), dashed: true, progress: sProg)
             }
-            let badgeText = "GAMBIT"
-            let gSize = max(8.5, labelSize * 0.78)
-            let onBottom = (suggestion?.badge != nil && suggestion?.to == gambit.move.to)
-            let gBadgeY = onBottom ? gTo.maxY - gSize * 1.5 - line * 0.5 : gTo.minY + line * 0.5
+            let onBottom = suggestion?.to == gambit.move.to
+            let y = onBottom ? gTo.maxY - chipHeight - line * 0.5 : gTo.minY + line * 0.5
             labels.append {
-                label(badgeText, at: CGPoint(x: gTo.minX + line * 0.5, y: gBadgeY),
-                      size: gSize, color: gambitColor, textColor: .black, scale: popScale(t: sProg), alpha: sProg)
+                label("⚡", at: CGPoint(x: gTo.minX + line * 0.5, y: y),
+                      size: labelSize, color: gambitColor, textColor: .black, scale: popScale(t: sProg), alpha: sProg)
             }
-            gambitCallout = "\u{26A1} Gambit: \(gambit.name) (\(gambit.move.san))"
         }
-        var reviewText: String?
-        var reviewColor: NSColor?
-        var reviewReasonLine: (text: String, color: NSColor, alpha: CGFloat, offsetY: CGFloat)?
+
+        // review of the move just played: a ring and its symbol (??, ?, ?!, !, !!...) on the square;
+        // the words go in the strip
         if options.showMoveReview, let review = a.moveReview, review.state == "ready",
            let toSq = review.to, let target = rect(toSq), let symbol = review.symbol, let kind = review.kind {
-            let color = reviewBadgeColor(kind)
+            let color = reviewColor(kind)
             let t = min(1, max(0, anim.reviewProgress))
             let fadeIn = min(1, t / 0.28)
             if t < 0.70 {
@@ -365,80 +363,71 @@ enum OverlayDrawing {
             color.withAlphaComponent(0.85 * fadeIn).setStroke()
             ring.stroke()
 
-            let bottomCorner = suggestion?.badge != nil && suggestion?.to == toSq
-            let badgeY = bottomCorner ? target.maxY - labelSize * 1.45 - line * 0.5 : target.minY + line * 0.5
-            let textColor: NSColor = (kind == "inaccuracy") ? .black : .white
+            let bottomCorner = suggestion?.to == toSq
+            let badgeY = bottomCorner ? target.maxY - chipHeight - line * 0.5 : target.minY + line * 0.5
             let badgeScale = popScale(t: min(1, t / 0.42))
             labels.append {
                 label(symbol, at: CGPoint(x: target.maxX - pillWidth(symbol, size: labelSize) - line * 0.5, y: badgeY),
-                      size: labelSize, color: color, textColor: textColor, scale: badgeScale, alpha: fadeIn)
+                      size: labelSize, color: color, textColor: .black, scale: badgeScale, alpha: fadeIn)
             }
-            if let san = review.san, let moveLabel = review.label {
-                let bestHint = review.best.map { " (best: \($0.san))" } ?? ""
-                reviewText = "\(san) \(symbol)  \(moveLabel)\(bestHint)"
-                reviewColor = color
-                if let reason = review.reason, !reason.isEmpty {
-                    let slide = (1 - easeOutCubic(min(1, t / 0.35))) * 6
-                    reviewReasonLine = ("\(san) \(symbol)  \(moveLabel) — \(reason)\(bestHint)", color, fadeIn, slide)
-                }
-            }
-        }
-        if options.showTurn || suggestion != nil || manualGuide != nil || autoHint != nil || reviewText != nil || options.openingLabel != nil {
-            var parts: [String] = []
-            if let autoHint {
-                parts.append(autoHint.name)
-                if let caption = autoHint.caption { parts.append(caption) }
-                if let side = autoHint.side ?? a.turn?.capitalized { parts.append(side) }
-            } else if let manualGuide, let opening = options.opening {
-                parts = [options.openingLabel ?? opening.name, manualGuide.caption]
-                if case let .next(_, ply) = manualGuide {
-                    parts.append(ply.isMultiple(of: 2) ? "White" : "Black")
-                } else if options.showTurn, let turn = a.turn {
-                    parts.append(turn.capitalized)
-                }
-            } else {
-                if let label = options.openingLabel { parts.append(label) }
-                if options.showTurn {
-                    parts.append(a.turn.map { $0.capitalized + " to move" } ?? "Turn unknown")
-                }
-            }
-            if let reviewText { parts.append(reviewText) }
-            if let engineLabel = suggestion?.engineLabel { parts.append(engineLabel) }
-            let text = parts.joined(separator: "   ·   ")
-            var size = min(18, max(10, cell * 0.19))
-            let criticalShown = options.showCritical && !state.engineStale && state.engine?.critical == true && a.turn != nil
-            let available = board.width - (criticalShown ? cell * 2.3 : 0)
-            size = min(size, size * available / pillWidth(text, size: size))
-            let y = board.minY >= size * 2 ? board.minY - size * 1.95 : board.minY + line
-            labels.append {
-                label(text, at: CGPoint(x: board.minX, y: y), size: size,
-                      color: NSColor(white: 0.09, alpha: 0.96), textColor: suggestion?.color ?? reviewColor ?? .white)
-            }
-        }
-        var bottomPills: [(text: String, color: NSColor, alpha: CGFloat, offsetY: CGFloat)] = []
-        if let reason = reviewReasonLine {
-            bottomPills.append(reason)
-        }
-        if let gambitCallout {
-            let gAlpha = easeOutCubic(min(1, max(0, anim.suggestionProgress)))
-            bottomPills.append((gambitCallout, gambitColor, gAlpha, (1 - gAlpha) * 4))
-        }
-        let rSizeBase = min(15, max(9.5, cell * 0.165))
-        let totalBottomH = CGFloat(bottomPills.count) * (rSizeBase * 1.85)
-        let belowFits = state.canvasHeight <= 0 || board.maxY + totalBottomH + line <= state.canvasHeight
-        var cursorY = belowFits ? board.maxY + line * 1.4 : board.maxY - totalBottomH - line
-        for pill in bottomPills {
-            var rSize = rSizeBase
-            rSize = min(rSize, rSize * board.width / pillWidth(pill.text, size: rSize))
-            let yPos = cursorY + pill.offsetY
-            labels.append {
-                label(pill.text, at: CGPoint(x: board.minX, y: yPos), size: rSize,
-                      color: NSColor(white: 0.09, alpha: 0.94), textColor: pill.color, alpha: pill.alpha)
-            }
-            cursorY += rSize * 1.75
         }
         labels.forEach { $0() }
         NSGraphicsContext.restoreGraphicsState()
+
+        // the strip is not dimmed by a hover: it carries the hover summary
+        if let status = StatusLine.make(state, options: options, hover: hover, gambit: gambit) {
+            NSGraphicsContext.saveGraphicsState()
+            if anim.boardAlpha < 1 { NSGraphicsContext.current?.cgContext.setAlpha(anim.boardAlpha) }
+            drawStatus(status, board: board, maxWidth: board.width - stripReserve, line: line)
+            NSGraphicsContext.restoreGraphicsState()
+        }
+    }
+
+    static func toneColor(_ tone: StatusLine.Tone) -> NSColor {
+        switch tone {
+        case .danger: return danger
+        case .suggestion: return suggestion
+        case .good: return safe
+        case .warning: return gambitColor
+        case .info: return NSColor(white: 0.88, alpha: 1)
+        case .paused: return NSColor(white: 0.62, alpha: 1)
+        }
+    }
+
+    /// One dark pill above the board: a coloured chip, the message at 13pt (never shrunk) and muted
+    /// detail; the detail is truncated first when the board is too narrow.
+    static func drawStatus(_ status: StatusLine, board: CGRect, maxWidth: CGFloat, line: CGFloat) {
+        let size: CGFloat = 13
+        let height = size * 1.85
+        let y = board.minY >= height + 4 ? board.minY - height - 4 : board.minY + line
+        let chipFont = NSFont.systemFont(ofSize: minTextSize, weight: .bold)
+        let chip = NSAttributedString(string: status.chip, attributes: [.font: chipFont, .foregroundColor: NSColor.black])
+        let chipSize = chip.size()
+        let chipRect = CGRect(x: board.minX + 4, y: y + (height - chipSize.height - 4) / 2,
+                              width: chipSize.width + 12, height: chipSize.height + 4)
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        let body = NSMutableAttributedString(string: status.text, attributes: [
+            .font: NSFont.systemFont(ofSize: size, weight: .semibold), .foregroundColor: NSColor.white, .paragraphStyle: paragraph,
+        ])
+        if let detail = status.detail {
+            body.append(NSAttributedString(string: "   " + detail, attributes: [
+                .font: NSFont.systemFont(ofSize: 12, weight: .regular), .foregroundColor: NSColor(white: 0.74, alpha: 1),
+                .paragraphStyle: paragraph,
+            ]))
+        }
+        let textX = chipRect.maxX + 8
+        let width = min(max(maxWidth, 160), textX - board.minX + body.size().width + 12)
+        let pill = CGRect(x: board.minX, y: y, width: width, height: height)
+        NSColor(white: 0.09, alpha: 0.96).setFill()
+        NSBezierPath(roundedRect: pill, xRadius: 6, yRadius: 6).fill()
+        toneColor(status.tone).setFill()
+        NSBezierPath(roundedRect: chipRect, xRadius: 4, yRadius: 4).fill()
+        chip.draw(at: CGPoint(x: chipRect.minX + 6, y: chipRect.minY + 2))
+        let textHeight = body.size().height
+        body.draw(with: CGRect(x: textX, y: y + (height - textHeight) / 2, width: pill.maxX - textX - 8, height: textHeight),
+                  options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
     }
 
     private static func easeOutCubic(_ t: CGFloat) -> CGFloat { 1 - pow(1 - t, 3) }
@@ -451,41 +440,66 @@ enum OverlayDrawing {
         return max(0.5, 1 + c3 * x * x * x + c1 * x * x)
     }
 
-    private static func reviewBadgeColor(_ kind: String) -> NSColor {
+    /// Move review colours follow the palette; the symbol on the chip always says which it is.
+    static func reviewColor(_ kind: String) -> NSColor {
         switch kind {
-        case "brilliant": return brilliant
-        case "great": return great
-        case "best", "excellent", "good": return goodMove
-        case "inaccuracy": return inaccuracy
-        case "mistake": return mistake
-        default: return blunderMove
+        case "brilliant": return suggestion
+        case "great", "best", "excellent", "good": return safe
+        case "inaccuracy": return gambitColor
+        default: return danger
         }
     }
 
     private static func center(_ r: CGRect) -> CGPoint { CGPoint(x: r.midX, y: r.midY) }
 
     /// Eval bar beside the board: on the right (chess.com and lichess put their own on the left), or
-    /// on the left when the board reaches the right edge of the canvas. White's share comes from
-    /// lichess's winning chances and sits at White's end of the board; the evaluation is written at
-    /// the end of the side that is ahead. Dimmed while it still shows the previous position.
+    /// on the left when the board reaches the right edge of the canvas. Square-cornered and outlined
+    /// so it doesn't read as a scrollbar, with a tick at 0, the evaluation in a pill at the end of the
+    /// side that is ahead, and a disc below it in the colour of the side to move. Hatched while the
+    /// engine waits for the side to move.
     static func drawEvalBar(_ engine: Analysis.Engine, displayWin: Double? = nil, stale: Bool,
-                            board: CGRect, flip: Bool, maxX: CGFloat) {
+                            board: CGRect, flip: Bool, turn: String? = nil, maxX: CGFloat) {
         let cell = board.width / 8
-        let width = max(7, cell * 0.145), gap = max(8, cell * 0.19)
+        let width = max(12, cell * 0.2), gap = max(10, cell * 0.2)
         var x = board.maxX + gap
         if maxX > 0, x + width > maxX - 2 { x = board.minX - gap - width }
         let bar = CGRect(x: x, y: board.minY, width: width, height: board.height)
-        let radius = width * 0.5
-        let alpha: CGFloat = stale ? 0.55 : 0.95
-        let shape = NSBezierPath(roundedRect: bar, xRadius: radius, yRadius: radius)
-        NSColor(white: 0.12, alpha: alpha).setFill()
+        let alpha: CGFloat = stale ? 0.75 : 0.95
+        let shape = NSBezierPath(roundedRect: bar, xRadius: 2, yRadius: 2)
+        NSColor(white: 0.14, alpha: alpha).setFill()
         shape.fill()
+        let size = max(minTextSize, cell * 0.15)
 
-        let size = max(8, cell * 0.13)
+        if let turn {
+            let d = width
+            let disc = NSBezierPath(ovalIn: CGRect(x: bar.midX - d / 2, y: bar.maxY + 5, width: d, height: d))
+            (turn == "white" ? NSColor(white: 0.97, alpha: 1) : NSColor(white: 0.08, alpha: 1)).setFill()
+            disc.fill()
+            NSColor(white: 0.5, alpha: 1).setStroke()
+            disc.lineWidth = 1
+            disc.stroke()
+        }
+
         guard engine.state == "ready", let targetWin = engine.win else {
+            if engine.state == "needs side to move" {
+                NSGraphicsContext.saveGraphicsState()
+                shape.addClip()
+                let hatch = NSBezierPath()
+                var offset = -bar.width
+                while offset < bar.height {
+                    hatch.move(to: CGPoint(x: bar.minX, y: bar.minY + offset + bar.width))
+                    hatch.line(to: CGPoint(x: bar.maxX, y: bar.minY + offset))
+                    offset += 7
+                }
+                hatch.lineWidth = 1.5
+                NSColor(white: 0.55, alpha: 0.6).setStroke()
+                hatch.stroke()
+                NSGraphicsContext.restoreGraphicsState()
+            }
+            outline(shape)
             let text = engine.state == "needs side to move" ? "?" : engine.state == "thinking" ? "\u{2026}" : "\u{2013}"
-            label(text, at: CGPoint(x: bar.midX - pillWidth(text, size: size) / 2, y: bar.midY - size * 0.6), size: size,
-                  color: NSColor(white: 0.4, alpha: 0.95))
+            label(text, at: CGPoint(x: bar.midX - pillWidth(text, size: size) / 2, y: bar.midY - size * 0.7), size: size,
+                  color: NSColor(white: 0.3, alpha: 0.95))
             return
         }
         let win = displayWin ?? targetWin
@@ -497,17 +511,32 @@ enum OverlayDrawing {
         NSColor(white: 0.97, alpha: alpha).setFill()
         NSBezierPath(rect: whitePart).fill()
         NSColor(white: 0.5, alpha: alpha).setFill()
-        NSBezierPath(rect: CGRect(x: bar.minX, y: bar.midY - 0.75, width: width, height: 1.5)).fill()
+        NSBezierPath(rect: CGRect(x: bar.minX, y: bar.midY - 1, width: width, height: 2)).fill()
         NSGraphicsContext.restoreGraphicsState()
+        outline(shape)
 
         let whiteAhead = targetWin >= 0
         let text = engine.text
         let w = pillWidth(text, size: size)
         let atBottom = whiteAhead != flip   // White's end is the bottom unless the board is flipped
-        let y = atBottom ? bar.maxY - size * 1.3 - 2 : bar.minY + 2
+        let y = atBottom ? bar.maxY - size * 1.5 - 2 : bar.minY + 2
         label(text, at: CGPoint(x: bar.midX - w / 2, y: y), size: size,
-              color: whiteAhead ? NSColor(white: 0.97, alpha: 0.95) : NSColor(white: 0.2, alpha: 0.95),
+              color: whiteAhead ? NSColor(white: 0.97, alpha: 0.98) : NSColor(white: 0.15, alpha: 0.98),
               textColor: whiteAhead ? .black : .white)
+    }
+
+    private static func outline(_ shape: NSBezierPath) {
+        NSColor(white: 0.55, alpha: 0.9).setStroke()
+        shape.lineWidth = 1
+        shape.stroke()
+    }
+
+    private static func centeredText(_ text: String, in rect: CGRect, size: CGFloat, color: NSColor) {
+        let string = NSAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: size, weight: .bold), .foregroundColor: color,
+        ])
+        let s = string.size()
+        string.draw(at: CGPoint(x: rect.midX - s.width / 2, y: rect.midY - s.height / 2))
     }
 
     /// Width of the pill `label` draws for this text.
@@ -594,6 +623,7 @@ final class OverlayView: NSView {
         }
     }
     var hover: HoverState? { didSet { needsDisplay = true } }
+    var gambitStatus: StatusLine? { didSet { needsDisplay = true } }  // mouse over the gambit's square
     var options = OverlayOptions() {
         didSet {
             updateSuggestionAnimation()
@@ -672,9 +702,11 @@ final class OverlayView: NSView {
         ensureAnimTimer()
     }
 
+    private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+
     private func ensureAnimTimer() {
         let needsEval = targetWin != nil && displayedWin != nil && abs((targetWin ?? 0) - (displayedWin ?? 0)) > 0.002
-        let needsLoop = boardFadeStart != nil || reviewAnimStart != nil || suggestionAnimStart != nil || needsEval
+        let needsLoop = !reduceMotion && boardFadeStart != nil || reviewAnimStart != nil || suggestionAnimStart != nil || needsEval
         guard needsLoop else {
             animTimer?.invalidate()
             animTimer = nil
@@ -714,8 +746,15 @@ final class OverlayView: NSView {
         let fade = boardFadeStart.map { min(1, CGFloat(now.timeIntervalSince($0) / Self.fadeInDuration)) } ?? 1
         let rev = reviewAnimStart.map { min(1, CGFloat(now.timeIntervalSince($0) / Self.reviewDuration)) } ?? 1
         let sug = suggestionAnimStart.map { min(1, CGFloat(now.timeIntervalSince($0) / Self.suggestionDuration)) } ?? 1
-        let anim = OverlayDrawing.Animation(boardAlpha: fade, reviewProgress: rev, suggestionProgress: sug, evalWin: displayedWin)
-        if let state { OverlayDrawing.draw(state, options: options, anim: anim) }
+        let hovering = hover != nil && options.showMoveSafety && hover?.fen == state?.analysis.fen
+        let dim: CGFloat = hovering ? 0.35 : 1
+        // Reduce Motion: no fade, pulse, pop or slide, and the eval bar jumps to its value
+        let anim = reduceMotion ? OverlayDrawing.Animation(dim: dim)
+            : OverlayDrawing.Animation(boardAlpha: fade, reviewProgress: rev, suggestionProgress: sug, evalWin: displayedWin, dim: dim)
+        if let state {
+            OverlayDrawing.draw(state, options: options, hover: hovering ? hover?.safety : nil,
+                                gambit: options.showGambits ? gambitStatus : nil, anim: anim)
+        }
         if let hover, options.showMoveSafety { OverlayDrawing.drawHover(hover) }
     }
 }
