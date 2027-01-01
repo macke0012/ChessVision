@@ -46,6 +46,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hoverKey: String?          // "<fen> <square>" currently shown or being fetched
     private var dragSquare: String?        // piece square where the mouse button went down
     private var hoverTask: Task<Void, Never>?
+    private var gambitReport: (fen: String, report: GambitReport)?  // /gambits for the shown position
+    private var gambitFetchFEN: String?    // position whose /gambits request is in flight
     private var loop: Task<Void, Never>?
     private var hotKeyRefs: [EventHotKeyRef] = []
     private var hotKeyHandler: EventHandlerRef?
@@ -91,9 +93,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Hover tracker
 
     /// Follows the mouse (no permission needed for its position). Over a piece, or while dragging
-    /// one, shows how safe each square it can move to is.
+    /// one, shows how safe each square it can move to is. Over the square where a gambit is shown,
+    /// the status strip rates that gambit instead.
     private func updateHover() {
-        guard enabled, options.showMoveSafety, let view = overlayView, let window = overlayWindow else {
+        guard enabled, options.showMoveSafety || options.showGambits, let view = overlayView, let window = overlayWindow else {
             clearHover()
             return
         }
@@ -106,6 +109,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let point = view.convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
         let pieces = pieceMap(fen)
         var square = OverlayDrawing.square(at: point, in: state.boardRect, flip: state.flip)
+        let gambitStatus: StatusLine? = {
+            guard !buttonDown, options.showGambits, let g = options.openingHint?.gambit, square == g.move.to,
+                  let cached = gambitReport, cached.fen == fen,
+                  let rated = cached.report.gambit(from: g.move.from, to: g.move.to) else { return nil }
+            return StatusLine.gambit(cached.report, rated)
+        }()
+        if view.gambitStatus != gambitStatus { view.gambitStatus = gambitStatus }
+        if gambitStatus != nil || !options.showMoveSafety { clearMoveHover(); return }
         if let s = square, pieces[s] == nil { square = nil }
         if buttonDown, dragSquare == nil { dragSquare = square }
         guard let square else { clearHover(); return }
@@ -130,9 +141,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func clearHover() {
+        if overlayView?.gambitStatus != nil { overlayView?.gambitStatus = nil }
+        clearMoveHover()
+    }
+
+    private func clearMoveHover() {
         hoverKey = nil
         hoverTask?.cancel()
         if overlayView?.hover != nil { overlayView?.hover = nil }
+    }
+
+    /// Rates the position's gambits once (the API is single-threaded, so a request holds up captures
+    /// for its search time) and keeps the result for the hover message and the details list.
+    private func fetchGambits(fen: String, turn: String?) {
+        guard gambitReport?.fen != fen, gambitFetchFEN != fen else { return }
+        gambitFetchFEN = fen
+        Task { [weak self] in
+            guard let self else { return }
+            let report = try? await self.api.gambits(fen: fen, turn: turn)
+            if self.gambitFetchFEN == fen { self.gambitFetchFEN = nil }
+            // a failure is cached too, so a missing engine isn't asked again every frame
+            self.gambitReport = (fen, report ?? GambitReport(state: "request failed", gambits: nil, settings: nil))
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -435,6 +465,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lines.append([hint.name, hint.caption].compactMap { $0 }.joined(separator: " · "))
             if let g = hint.gambit {
                 lines.append("Gambit available: \(g.name) (\(g.move.san))")
+                if let cached = gambitReport, cached.fen == shownFEN {
+                    lines += cached.report.gambits == nil
+                        ? ["    Gambit rating unavailable (\(cached.report.state))"] : cached.report.detailLines()
+                } else if gambitFetchFEN != nil {
+                    lines.append("    Rating gambits with Stockfish…")
+                }
             }
             if hint.move != nil, let side = hint.side { guideTurn = side }
         } else if let opening = options.opening, let fen = shownFEN {
@@ -706,6 +742,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         options.openingHint = resolved.hint
                         options.openingLabel = resolved.label
                     }
+                }
+                if options.showGambits, let hint = options.openingHint, hint.gambit != nil {
+                    fetchGambits(fen: fen, turn: analysis.turn ?? hint.side?.lowercased())
                 }
                 var engine = analysis.engine, stale = false
                 if engine?.state == "ready" {

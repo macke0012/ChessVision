@@ -11,7 +11,9 @@ in an image, recognizes the position and annotates pins and attacked pieces.
     GET  /gambits?fen=<full FEN, or placement>&turn=white|black&depth=14
          -> gambit explorer for the opening trainer (see chessvision/gambits.py): every book gambit
             and off-book sacrifice for the side to move, ranked by full-strength Stockfish, each with
-            its eval, verdict, sacrifice, main line, best replies and search depth, plus "settings"
+            its eval, verdict, sacrifice, main line, best replies, search depth, "reasons" (why to play
+            it, each flagged engine=true when the engine line shows it, false for a general principle)
+            and a short "why", plus "settings"
             (engine, depth, strength). turn is needed with a bare placement (castling then assumed
             from the piece placement). Takes seconds: one search per candidate move.
     POST /analyze?flip=auto|0|1&region=0|1&turn=auto|white|black&elo=800|full  body: PNG or JPEG bytes of a screen capture

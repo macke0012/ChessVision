@@ -49,7 +49,7 @@ func winGain(_ piece: Analysis.AttackedPiece, fen: String?) -> Int? {
 }
 
 /// The single message in the strip above the board: a chip, one line, and muted detail.
-/// Priority: threat › only move › hover › engine paused › move review › suggestion › opening › side to move.
+/// Priority: threat › only move › hover (gambit square or piece) › engine paused › move review › suggestion › opening › side to move.
 struct StatusLine: Equatable {
     enum Tone: Equatable { case danger, suggestion, good, warning, info, paused }
     var chip: String
@@ -63,7 +63,17 @@ struct StatusLine: Equatable {
     static let pausedText = "Engine paused: side to move unknown"
     static let pausedDetail = "Press ⌃⌥T to set White or Black"
 
-    static func make(_ state: OverlayState, options: OverlayOptions, hover: MoveSafety? = nil) -> StatusLine? {
+    /// The mouse over the square where a gambit is shown: its rank, eval and why, in the gambit's amber.
+    static func gambit(_ report: GambitReport, _ g: GambitReport.Gambit) -> StatusLine {
+        let line = g.line.prefix(5).joined(separator: " ") + (g.line.count > 5 ? " …" : "")
+        let strength = report.settings?.strength.components(separatedBy: " (").first ?? "full"
+        return StatusLine(chip: "⚡ #\(g.rank)/\(report.gambits?.count ?? 1)",
+                          text: "\(g.name ?? "Off-book") \(g.san) \(g.eval.text) \(g.verdict)",
+                          detail: "Why: \(g.why) · \(line) · depth \(g.depth), \(strength)", tone: .warning)
+    }
+
+    static func make(_ state: OverlayState, options: OverlayOptions, hover: MoveSafety? = nil,
+                     gambit: StatusLine? = nil) -> StatusLine? {
         let a = state.analysis
         if options.showThreats, let t = a.threats?.first {
             return StatusLine(chip: "THREAT", text: "\(t.side.capitalized) threatens mate in \(t.n)",
@@ -78,6 +88,7 @@ struct StatusLine: Equatable {
                               detail: e.loss.map { String(format: "The next best gives away about %.1f", $0) },
                               tone: .danger, announce: true)
         }
+        if let gambit { return gambit }
         if let hover {
             let safe = hover.moves.filter { !["trade", "blunder"].contains($0.kind) }.count
             let trades = hover.moves.filter { $0.kind == "trade" }.count

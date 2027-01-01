@@ -102,6 +102,94 @@ def _san_line(board: chess.Board, moves: list[chess.Move]) -> list[str]:
     return out
 
 
+def _developed(board: chess.Board, color: chess.Color) -> int:
+    back = 0 if color == chess.WHITE else 7
+    return sum(chess.square_rank(sq) != back
+               for sq in board.pieces(chess.KNIGHT, color) | board.pieces(chess.BISHOP, color))
+
+
+TRAP_DROP = 150  # centipawns: a top-3 reply this much worse for the opponent than their best is a trap
+
+
+def explain(board: chess.Board, main: list[chess.Move], reply_cps: list[int], replies: list[dict],
+            cp: int, eval_text: str, material_after: int) -> list[dict]:
+    """Why the gambit is worth playing, read off the engine's main line `main` (gambit move first).
+
+    Each reason is {kind, short, text, engine}: engine=True when the main line or the MultiPV replies
+    show it, False for a general opening principle the engine did not check."""
+    side, opp = board.turn, not board.turn
+    end = board.copy(stack=False)
+    tempo = []
+    for ply, move in enumerate(main):
+        if move not in end.legal_moves:
+            break
+        if ply % 2 == 0:  # the gambit player's moves
+            san = end.san(move)
+            end.push(move)
+            queen = end.pieces(chess.QUEEN, opp)
+            if end.is_check() or any(move.to_square in end.attackers(side, q) for q in queen):
+                tempo.append(san)
+        else:
+            end.push(move)
+    reasons = []
+
+    lead_before = _developed(board, side) - _developed(board, opp)
+    lead_after = _developed(end, side) - _developed(end, opp)
+    if lead_after > max(0, lead_before):
+        reasons.append({"kind": "development", "engine": True, "short": f"development lead +{lead_after}",
+                        "text": f"Development lead: after the engine line you have {lead_after} more minor "
+                                f"piece{'s' if lead_after > 1 else ''} out than your opponent."})
+
+    king = end.king(opp)
+    if king is not None:
+        kf = chess.square_file(king)
+        for f in range(max(0, kf - 1), min(7, kf + 1) + 1):
+            mask = chess.BB_FILES[f]
+            if board.pieces_mask(chess.PAWN, side) & mask and not end.pieces_mask(chess.PAWN, side) & mask:
+                name = chess.FILE_NAMES[f]
+                kind = "open" if not end.pieces_mask(chess.PAWN, opp) & mask else "half-open"
+                reasons.append({"kind": "open_lines", "engine": True, "short": f"{kind} {name}-file",
+                                "text": f"Open lines: your {name}-pawn is gone, leaving a {kind} {name}-file "
+                                        f"toward the king on {chess.square_name(king)} for your rooks."})
+
+    if tempo:
+        reasons.append({"kind": "tempo", "engine": True, "short": f"tempo with {tempo[0]}",
+                        "text": "Tempo: in the engine line you gain time with "
+                                f"{', '.join(tempo)} (check or attack on the queen)."})
+
+    if material_after < 0 and cp - 100 * material_after >= 50:
+        reasons.append({"kind": "compensation", "engine": True, "short": f"{-material_after} down, eval {eval_text}",
+                        "text": f"Compensation: {-material_after} pawn unit{'s' if material_after < -1 else ''} down "
+                                f"after the engine line, yet the engine rates it {eval_text}: the activity is "
+                                f"worth about {(cp - 100 * material_after) / 100:.1f} pawns."})
+    elif material_after >= 0:
+        reasons.append({"kind": "compensation", "engine": True, "short": "material comes back",
+                        "text": f"Material comes back: level or better material at the end of the engine line "
+                                f"(eval {eval_text})."})
+
+    for reply, reply_cp in zip(replies[1:], reply_cps[1:]):
+        if reply_cp - reply_cps[0] >= TRAP_DROP:
+            reasons.append({"kind": "trap", "engine": True, "short": f"trap: {reply['san']}?",
+                            "text": f"Trap: if they answer {reply['san']}, the engine gives you "
+                                    f"{reply['eval']['text']}, {(reply_cp - reply_cps[0]) / 100:.1f} pawns better "
+                                    "than against their best reply."})
+
+    gambit = board.copy(stack=False)
+    gambit.push(main[0])
+    accept = main[1] if len(main) > 1 else None
+    if accept is not None and gambit.piece_type_at(accept.from_square) == chess.PAWN \
+            and chess.square_file(accept.from_square) in (3, 4) and gambit.is_capture(accept):
+        pawn = chess.FILE_NAMES[chess.square_file(accept.from_square)]
+        reasons.append({"kind": "principle", "engine": False, "short": "their centre pawn is deflected",
+                        "text": f"General principle (not engine-checked): taking pulls their {pawn}-pawn off the "
+                                "centre, leaving you more room for central pawns."})
+    elif board.fullmove_number <= 12:
+        reasons.append({"kind": "principle", "engine": False, "short": "a pawn for time",
+                        "text": "General principle (not engine-checked): in the opening a pawn is roughly worth "
+                                "two or three tempi of development."})
+    return reasons
+
+
 def candidates(board: chess.Board) -> list[dict]:
     """Every gambit move available: book gambits first, then off-book moves that offer material."""
     book = book_gambits().get((board.board_fen(), board.turn), {})
@@ -155,6 +243,11 @@ def explore(board: chess.Board, engine: chess.engine.SimpleEngine, depth: int = 
             if m not in end.legal_moves:
                 break
             end.push(m)
+        reply_list = [{"san": after.san(line["pv"][0]), "eval": _score(line["score"], side),
+                    "line": _san_line(after, line["pv"])} for line in lines]
+        material_after = _material(end, side) - material_before
+        reasons = explain(board, main, [line["score"].pov(side).score(mate_score=MATE_SCORE) for line in lines],
+                          reply_list, cp, rating["text"], material_after)
         sac = f"{cand['what']} sacrifice (net -{cand['material']} in pawn units)" \
             if cand["material"] else "book gambit (no material en prise right away)"
         result["gambits"].append({
@@ -165,9 +258,10 @@ def explore(board: chess.Board, engine: chess.engine.SimpleEngine, depth: int = 
             "vs_best": round((best["score"].pov(side).score(mate_score=MATE_SCORE) - cp) / 100, 2),
             "depth": min(line.get("depth", 0) for line in lines),
             "line": _san_line(board, main),
-            "material_after_line": _material(end, side) - material_before,
-            "replies": [{"san": after.san(line["pv"][0]), "eval": _score(line["score"], side),
-                         "line": _san_line(after, line["pv"])} for line in lines],
+            "material_after_line": material_after,
+            "replies": reply_list,
+            "reasons": reasons,
+            "why": ", ".join(r["short"] + ("" if r["engine"] else " (principle)") for r in reasons[:2]),
         })
 
     result["gambits"].sort(key=lambda g: (-g["score"], g["source"] != "book"))
@@ -202,6 +296,7 @@ def format_report(result: dict) -> str:
                    f"{g['sacrifice']['label']}; {where}; costs {g['vs_best']:+.2f} vs best; depth {g['depth']}")
         out.append(f"     line: {' '.join(g['line'])}  (material at end: {g['material_after_line']:+d})")
         out.append("     replies: " + ", ".join(f"{r['san']} {r['eval']['text']}" for r in g["replies"]))
+        out.extend(f"     why: {r['text']}" for r in g["reasons"])
     if result["discarded"]:
         out.append(f"({result['discarded']} off-book sacrifices scored below "
                    f"{OFF_BOOK_FLOOR / 100:+.1f} and were left out as blunders)")

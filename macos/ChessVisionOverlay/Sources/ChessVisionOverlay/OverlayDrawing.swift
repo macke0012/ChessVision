@@ -142,7 +142,8 @@ enum OverlayDrawing {
         var dim: CGFloat = 1        // annotations fade to 35% while a piece is hovered
     }
 
-    static func draw(_ state: OverlayState, options: OverlayOptions, hover: MoveSafety? = nil, anim: Animation = Animation()) {
+    static func draw(_ state: OverlayState, options: OverlayOptions, hover: MoveSafety? = nil, gambit: StatusLine? = nil,
+                     anim: Animation = Animation()) {
         let board = state.boardRect
         let a = state.analysis
         let cell = board.width / 8
@@ -374,7 +375,7 @@ enum OverlayDrawing {
         NSGraphicsContext.restoreGraphicsState()
 
         // the strip is not dimmed by a hover: it carries the hover summary
-        if let status = StatusLine.make(state, options: options, hover: hover) {
+        if let status = StatusLine.make(state, options: options, hover: hover, gambit: gambit) {
             NSGraphicsContext.saveGraphicsState()
             if anim.boardAlpha < 1 { NSGraphicsContext.current?.cgContext.setAlpha(anim.boardAlpha) }
             drawStatus(status, board: board, maxWidth: board.width - stripReserve, line: line)
@@ -622,6 +623,7 @@ final class OverlayView: NSView {
         }
     }
     var hover: HoverState? { didSet { needsDisplay = true } }
+    var gambitStatus: StatusLine? { didSet { needsDisplay = true } }  // mouse over the gambit's square
     var options = OverlayOptions() {
         didSet {
             updateSuggestionAnimation()
@@ -749,7 +751,10 @@ final class OverlayView: NSView {
         // Reduce Motion: no fade, pulse, pop or slide, and the eval bar jumps to its value
         let anim = reduceMotion ? OverlayDrawing.Animation(dim: dim)
             : OverlayDrawing.Animation(boardAlpha: fade, reviewProgress: rev, suggestionProgress: sug, evalWin: displayedWin, dim: dim)
-        if let state { OverlayDrawing.draw(state, options: options, hover: hovering ? hover?.safety : nil, anim: anim) }
+        if let state {
+            OverlayDrawing.draw(state, options: options, hover: hovering ? hover?.safety : nil,
+                                gambit: options.showGambits ? gambitStatus : nil, anim: anim)
+        }
         if let hover, options.showMoveSafety { OverlayDrawing.drawHover(hover) }
     }
 }

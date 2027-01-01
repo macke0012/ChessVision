@@ -9,7 +9,7 @@ from pathlib import Path
 import chess
 
 from chessvision.engine import find_stockfish
-from chessvision.gambits import book_gambits, candidates, explore, open_engine
+from chessvision.gambits import book_gambits, candidates, explain, explore, open_engine
 
 DEPTH = 10
 KINGS_GAMBIT = "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"  # 1. e4 e5, White to move
@@ -31,6 +31,41 @@ class Candidates(unittest.TestCase):
         cands = candidates(board)
         self.assertTrue(cands)
         self.assertTrue(all(c["source"] == "engine" and c["material"] >= 1 for c in cands))
+
+
+class Explain(unittest.TestCase):
+    def test_kings_gambit_explanation(self):
+        # a real depth-10 main line after 1. e4 e5 2. f4; the engine tests below check a live one
+        board = chess.Board(KINGS_GAMBIT)
+        main = [board.parse_san("f4")]
+        b = board.copy()
+        b.push(main[0])
+        for san in "exf4 Bc4 Qh4+ Kf1 d6 Nc3".split():
+            main.append(b.push_san(san))
+        replies = [{"san": "exf4", "eval": {"text": "-0.37"}}, {"san": "d5", "eval": {"text": "-0.02"}}]
+        reasons = explain(board, main, [-37, -2], replies, -37, "-0.37", -1)
+        by_kind = {r["kind"]: r for r in reasons}
+        self.assertEqual(by_kind["development"]["short"], "development lead +2")
+        self.assertEqual(by_kind["open_lines"]["short"], "half-open f-file")
+        self.assertIn("e8", by_kind["open_lines"]["text"])
+        self.assertIn("0.6 pawns", by_kind["compensation"]["text"])
+        self.assertNotIn("trap", by_kind)  # d5 is only 0.35 worse for Black, below TRAP_DROP
+        self.assertNotIn("tempo", by_kind)  # White gives no check and never hits the queen here
+        self.assertFalse(by_kind["principle"]["engine"])
+        self.assertTrue(by_kind["principle"]["text"].startswith("General principle (not engine-checked)"))
+        self.assertTrue(all(r["engine"] for r in reasons if r["kind"] != "principle"))
+
+    def test_trap_and_tempo(self):
+        board = chess.Board(KINGS_GAMBIT)
+        main = [board.parse_san("f4")]
+        b = board.copy()
+        b.push(main[0])
+        for san in "Qh4+ g3".split():
+            main.append(b.push_san(san))
+        replies = [{"san": "exf4", "eval": {"text": "-0.37"}}, {"san": "Qh4+", "eval": {"text": "+2.10"}}]
+        kinds = {r["kind"]: r for r in explain(board, main, [-37, 210], replies, -37, "-0.37", -1)}
+        self.assertEqual(kinds["trap"]["short"], "trap: Qh4+?")
+        self.assertEqual(kinds["tempo"]["short"], "tempo with g3")  # g3 hits the queen on h4
 
 
 @unittest.skipUnless(find_stockfish(), "Stockfish not installed")
@@ -66,6 +101,8 @@ class Explore(unittest.TestCase):
         self.assertIn("exf4", [r["san"] for r in f4["replies"]])
         self.assertGreater(f4["score"], -150)  # a playable gambit, not a blunder
         self.assertGreaterEqual(f4["vs_best"], 0)  # at full strength it's not better than the best move
+        self.assertTrue(any(r["engine"] for r in f4["reasons"]))  # at least one reason the engine line shows
+        self.assertTrue(f4["why"])
 
     def test_off_book(self):
         result = explore(chess.Board(OFF_BOOK), self.engine, depth=DEPTH)
