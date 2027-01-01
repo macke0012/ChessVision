@@ -102,6 +102,22 @@ struct Analysis: Decodable {
     let engine: Engine?
     let moveReview: MoveReview?
 
+    var clipboardFEN: String? {
+        guard let fen else { return nil }
+        let fields = fen.split(whereSeparator: \.isWhitespace)
+        if fields.count == 6 { return fields.joined(separator: " ") }
+        guard fields.count == 1, let turn, ["white", "black"].contains(turn) else { return nil }
+        // A single screenshot has no clocks or castling history. Keep any observed double pawn push.
+        let rights = fen == Opening.startingFEN ? "KQkq" : "-"
+        var enPassant = "-"
+        if let move = moveReview, let from = move.from, let to = move.to, let file = to.first,
+           from == "\(file)\(turn == "black" ? 2 : 7)", to == "\(file)\(turn == "black" ? 4 : 5)",
+           pieceMap(fen)[to] == (turn == "black" ? "P" : "p") {
+            enPassant = "\(file)\(turn == "black" ? 3 : 6)"
+        }
+        return "\(fields[0]) \(turn == "white" ? "w" : "b") \(rights) \(enPassant) 0 1"
+    }
+
     static func decode(_ data: Data) throws -> Analysis {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
