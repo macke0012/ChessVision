@@ -133,7 +133,7 @@ open "macos/build/ChessVision Overlay.app"
 
 The overlay's tests (board anchoring and the opening book) run with `swift test` in `macos/ChessVisionOverlay`. They need Xcode's toolchain: run `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer` once, or prefix the command with `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`. The opening-book test reads the book from the built app and is skipped until `macos/build_app.sh` has run.
 
-If capture is paused, choose **♞ → Request or Retry Screen Recording…**. Allow ChessVision Overlay in System Settings > Privacy & Security > Screen & System Audio Recording, then retry or reopen the app. Denying access leaves capture paused until you retry or relaunch. The ♞ menu has the toggles (board orientation, side to move, which annotations to show), a legend and Copy FEN. The API log is in `~/Library/Logs/ChessVisionOverlay/board_api.log`.
+If capture is paused, choose **♞ → Request or Retry Screen Recording…**. Allow ChessVision Overlay in System Settings > Privacy & Security > Screen & System Audio Recording, then retry or reopen the app. Denying access leaves capture paused until you retry or relaunch. The ♞ menu has three modes (Openings ⌃⌥1, Analyse ⌃⌥2, Quiet ⌃⌥3), side to move (⌃⌥T cycles Auto / White / Black; the engine pauses until it's known and the overlay says so), board orientation, every annotation switch under Show, a legend and Copy FEN. The API log is in `~/Library/Logs/ChessVisionOverlay/board_api.log`.
 
 There is no Windows version yet; [docs/windows-spec.md](docs/windows-spec.md) is a spec for building one that reuses the same board API.
 

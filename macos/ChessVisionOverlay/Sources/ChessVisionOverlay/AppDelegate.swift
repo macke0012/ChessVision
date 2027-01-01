@@ -21,18 +21,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var turnMode = "auto"          // "auto", "white" or "black"
     private enum OpeningMode: Equatable { case off, automatic, manual(String) }
 
-    private var options = OverlayOptions()
+    private var options = OverlayOptions() { didSet { overlayView?.options = options } }
+    private var announcer = Announcer()
+    private static let persistedToggles: [WritableKeyPath<OverlayOptions, Bool>: String] = [
+        \.showBrilliant: "showBrilliant", \.showMoveReview: "showMoveReview", \.showGambits: "showGambits",
+    ]
     private var openingMode: OpeningMode = .automatic
     private let openingItem = NSMenuItem(title: "Opening guide", action: nil, keyEquivalent: "")
     private let engineStrengthItem = NSMenuItem(title: "Engine move strength", action: nil, keyEquivalent: "")
     private let copyLineItem = NSMenuItem(title: "Copy practice line", action: #selector(copyLine), keyEquivalent: "")
     private var lastAnalysis: Analysis?
-    private var infoItems: [NSMenuItem] = []
     private var region: CGRect?            // last board area (display points), nil = search whole screen
     private var candidateFEN: String?
     private var shownFEN: String?
     private var lastReadyEngine: Analysis.Engine?  // shown (dimmed) while Stockfish works on a new position
-    private var status = "Starting…"
+    private var status = "Starting…" { didSet { updateButtonAccessibility() } }
     private var anchor = BoardAnchor()
     private var lastConfirmed = Date.distantPast
     private var permissionMissing = false
@@ -48,6 +51,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hotKeyHandler: EventHandlerRef?
 
     private let statusMenuItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let detailsMenu = NSMenu(title: "Position details")
+    private let turnItem = NSMenuItem(title: "Side to move", action: #selector(cycleTurnMode), keyEquivalent: "t")
     private let fenMenuItem = NSMenuItem(title: "", action: #selector(copyFEN), keyEquivalent: "c")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -66,9 +71,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let savedElo = UserDefaults.standard.object(forKey: "bestMoveElo") as? Int {
             options.bestMoveElo = savedElo > 0 ? savedElo : nil
         }
-        options.showBrilliant = UserDefaults.standard.object(forKey: "showBrilliant") as? Bool ?? true
-        options.showMoveReview = UserDefaults.standard.object(forKey: "showMoveReview") as? Bool ?? true
-        options.showGambits = UserDefaults.standard.object(forKey: "showGambits") as? Bool ?? true
+        for (key, name) in Self.persistedToggles {
+            options[keyPath: key] = UserDefaults.standard.object(forKey: name) as? Bool ?? true
+        }
+        // A fresh install starts in Analyse; "custom" keeps the switches saved above.
+        switch UserDefaults.standard.string(forKey: "overlayMode") {
+        case nil: OverlayMode.analyse.apply(to: &options)
+        case let saved?: OverlayMode(rawValue: saved)?.apply(to: &options)
+        }
         setUpOverlay()
         setUpMenu()
         registerHotKeys()
@@ -148,14 +158,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func setUpMenu() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "♞"
+        statusItem.button?.setAccessibilityLabel("ChessVision overlay")
+        updateButtonAccessibility()
         let menu = NSMenu()
         menu.delegate = self
         statusMenuItem.isEnabled = false
         menu.addItem(statusMenuItem)
+        menu.addItem(withTitle: detailsMenu.title, action: nil, keyEquivalent: "").submenu = detailsMenu
         fenMenuItem.target = self
         menu.addItem(fenMenuItem)
         menu.addItem(.separator())
-        menu.addItem(toggle("Overlay enabled", #selector(toggleEnabled), "e", modifiers: [.control, .option]))
+
+        for (index, mode) in OverlayMode.allCases.enumerated() {
+            let item = toggle(mode.title, #selector(selectMode(_:)), "\(index + 1)", modifiers: [.control, .option])
+            item.representedObject = mode.rawValue
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        turnItem.target = self
+        turnItem.keyEquivalentModifierMask = [.control, .option]
+        menu.addItem(turnItem)
         let flipItem = NSMenuItem(title: "Board orientation", action: nil, keyEquivalent: "")
         let flipMenu = NSMenu()
         for (title, mode) in [("Automatic (from where the pieces stand)", "auto"), ("White at bottom", "white"), ("Black at bottom", "black")] {
@@ -165,58 +187,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         flipItem.submenu = flipMenu
         menu.addItem(flipItem)
-        let turnItem = NSMenuItem(title: "Side to move", action: nil, keyEquivalent: "")
-        let turnMenu = NSMenu()
-        for (title, mode) in [("Auto (from check, moves seen or last-move highlight)", "auto"), ("White", "white"), ("Black", "black")] {
-            let item = toggle(title, #selector(setTurnMode(_:)), "")
-            item.representedObject = mode
-            turnMenu.addItem(item)
+
+        let show = NSMenu(title: "Show")
+        menu.addItem(withTitle: show.title, action: nil, keyEquivalent: "").submenu = show
+        let sections: [(String, [(String, WritableKeyPath<OverlayOptions, Bool>, String)])] = [
+            ("Suggestions", [("Opening book move", \.showOpeningMove, ""), ("Gambits", \.showGambits, "g"),
+                             ("Engine move (Stockfish)", \.showBestMove, "s"), ("Brilliant sacrifices (!!)", \.showBrilliant, "b")]),
+            ("Warnings", [("Pieces in danger", \.showDanger, ""), ("Attacker lines", \.showAttackerArrows, ""),
+                          ("Defended pieces under attack", \.showDefended, ""), ("Mate in one or two", \.showMates, ""),
+                          ("Mate threats", \.showThreats, ""), ("Forks", \.showForks, ""), ("Pins", \.showPins, ""),
+                          ("Only-move warning", \.showCritical, "")]),
+            ("Feedback", [("Move review", \.showMoveReview, "r"), ("Move safety on hover", \.showMoveSafety, ""),
+                          ("Evaluation bar", \.showEvalBar, "v")]),
+        ]
+        for (header, toggles) in sections {
+            if !show.items.isEmpty { show.addItem(.separator()) }
+            show.addItem(.sectionHeader(title: header))
+            for (title, key, hotKey) in toggles {
+                let item = toggle(title, #selector(toggleOption(_:)), hotKey, modifiers: hotKey.isEmpty ? nil : [.control, .option])
+                item.representedObject = key
+                show.addItem(item)
+            }
         }
-        turnItem.submenu = turnMenu
-        menu.addItem(turnItem)
-        menu.addItem(.separator())
-        setUpOpeningMenu()
-        menu.addItem(openingItem)
-        menu.addItem(toggle("Gambit alerts", #selector(toggleGambits), "g", modifiers: [.control, .option]))
-        menu.addItem(toggle("Brilliant mode (!! sacrifices)", #selector(toggleBrilliant), "b", modifiers: [.control, .option]))
-        menu.addItem(toggle("Move review (after move)", #selector(toggleMoveReview), "r", modifiers: [.control, .option]))
-        menu.addItem(toggle("Show top engine move (Stockfish)", #selector(toggleBestMove), "s", modifiers: [.control, .option]))
         setUpEngineStrengthMenu()
         menu.addItem(engineStrengthItem)
-        menu.addItem(toggle("Evaluation bar", #selector(toggleEvalBar), "v", modifiers: [.control, .option]))
-        menu.addItem(toggle("Critical move warning", #selector(toggleCritical), ""))
-        menu.addItem(toggle("Move safety on hover", #selector(toggleMoveSafety), ""))
+        setUpOpeningMenu()
+        menu.addItem(openingItem)
 
-        let tactics = NSMenu(title: "Tactics")
-        menu.addItem(withTitle: tactics.title, action: nil, keyEquivalent: "").submenu = tactics
-        tactics.addItem(toggle("Mate in one or two", #selector(toggleMates), ""))
-        tactics.addItem(toggle("Mate threats", #selector(toggleThreats), ""))
-        tactics.addItem(toggle("Forks", #selector(toggleForks), ""))
-        tactics.addItem(toggle("Pins", #selector(togglePins), ""))
-        tactics.addItem(.separator())
-        tactics.addItem(toggle("Pieces in danger", #selector(toggleDanger), ""))
-        tactics.addItem(toggle("Defended pieces under attack", #selector(toggleDefended), ""))
-        tactics.addItem(toggle("Attacker arrows", #selector(toggleArrows), ""))
-
-        let guide = NSMenu(title: "Color guide")
+        let guide = NSMenu(title: "Legend")
         menu.addItem(withTitle: guide.title, action: nil, keyEquivalent: "").submenu = guide
-        guide.addItem(legend("➜  Opening guide", OverlayDrawing.openingColor))
-        guide.addItem(legend("⚡  Gambit available", OverlayDrawing.gambitColor))
-        guide.addItem(legend("‼  Brilliant sacrifice", OverlayDrawing.brilliant))
-        guide.addItem(legend("➜  Top engine move", OverlayDrawing.best))
-        guide.addItem(legend("➜  Forced mate", OverlayDrawing.mate))
-        guide.addItem(legend("⇢  Opponent’s mate threat", OverlayDrawing.threat))
-        guide.addItem(legend("➜  Fork · dashed for opponent", OverlayDrawing.fork))
-        guide.addItem(legend("▢  Only one good move", OverlayDrawing.critical))
-        guide.addItem(legend("■  Piece in danger", OverlayDrawing.threatened))
-        guide.addItem(legend("■  Piece you can win", OverlayDrawing.canWin))
-        guide.addItem(legend("■  Attacked but defended", OverlayDrawing.defended))
-        guide.addItem(legend("◌  Pinned piece", OverlayDrawing.pin))
+        guide.addItem(legend("➜  Suggested move: solid arrow + BOOK / ENGINE / !! / M1", OverlayDrawing.suggestion))
+        guide.addItem(legend("⚡  Gambit: dashed arrow + ⚡", OverlayDrawing.gambitColor))
+        guide.addItem(legend("■  Danger to you: ring + CHECK / ! · dashed THREAT", OverlayDrawing.danger))
+        guide.addItem(legend("■  Piece you can win: ring + “+N” · dashed FORK", OverlayDrawing.canWin))
+        guide.addItem(legend("◌  Pin: dashed line + PIN", OverlayDrawing.pin))
         guide.addItem(.separator())
-        guide.addItem(legend("●  Safe move", OverlayDrawing.safe))
-        guide.addItem(legend("●  Equal trade", OverlayDrawing.trade))
-        guide.addItem(legend("●  Material loss", OverlayDrawing.blunder))
+        guide.addItem(legend("✓  Hover: safe move", OverlayDrawing.safe))
+        guide.addItem(legend("=  Hover: equal trade (also defended pieces)", OverlayDrawing.trade))
+        guide.addItem(legend("✕  Hover: loses material", OverlayDrawing.blunder))
+        guide.addItem(.separator())
+        guide.addItem(legend("!! ! ★  Move review: good moves", OverlayDrawing.safe))
+        guide.addItem(legend("?!  Move review: inaccuracy", OverlayDrawing.gambitColor))
+        guide.addItem(legend("? ??  Move review: mistake, blunder", OverlayDrawing.danger))
         menu.addItem(.separator())
+        menu.addItem(toggle("Overlay enabled", #selector(toggleEnabled), "e", modifiers: [.control, .option]))
         menu.addItem(toggle("Request or Retry Screen Recording…", #selector(retryRecording), ""))
         let settings = NSMenuItem(title: "Open Screen Recording Settings…", action: #selector(openSettings), keyEquivalent: "")
         settings.target = self
@@ -311,6 +325,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             (4, kVK_ANSI_B),  // Control+Option+B: Brilliant mode
             (5, kVK_ANSI_R),  // Control+Option+R: Move review
             (6, kVK_ANSI_G),  // Control+Option+G: Gambit alerts
+            (7, kVK_ANSI_T),  // Control+Option+T: cycle side to move
+            (8, kVK_ANSI_1),  // Control+Option+1/2/3: Openings, Analyse, Quiet
+            (9, kVK_ANSI_2),
+            (10, kVK_ANSI_3),
         ]
         for (id, keyCode) in bindings {
             var ref: EventHotKeyRef?
@@ -334,11 +352,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func handleHotKey(_ id: UInt32) {
         switch id {
         case 1: toggleEnabled()
-        case 2: toggleBestMove()
-        case 3: toggleEvalBar()
-        case 4: toggleBrilliant()
-        case 5: toggleMoveReview()
-        case 6: toggleGambits()
+        case 2: toggle(\.showBestMove, name: "Engine move")
+        case 3: toggle(\.showEvalBar, name: "Evaluation bar")
+        case 4: toggle(\.showBrilliant, name: "Brilliant sacrifices")
+        case 5: toggle(\.showMoveReview, name: "Move review")
+        case 6: toggle(\.showGambits, name: "Gambits")
+        case 7: cycleTurnMode()
+        case 8, 9, 10: applyMode(OverlayMode.allCases[Int(id) - 8])
         default: break
         }
     }
@@ -367,16 +387,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         copyLineItem.toolTip = options.opening?.line(for: shownFEN)?.notation
         fenMenuItem.title = shownFEN.map { "Copy FEN: \($0)" } ?? "Copy FEN (no position yet)"
         fenMenuItem.isEnabled = shownFEN != nil
+        let turnSource = turnMode == "auto" ? lastAnalysis?.turn.map { " (\($0.capitalized) \(lastAnalysis?.turnSource ?? ""))" } ?? " (unknown)" : ""
+        turnItem.title = "Side to move: \(turnModeTitle(turnMode))\(turnSource)"
 
-        // what the current position holds: side to move, mates, threats
-        infoItems.forEach { menu.removeItem($0) }
-        infoItems = infoLines().map { line in
-            let item = NSMenuItem(title: line, action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            return item
+        // what the current position holds: side to move, mates, threats. Enabled (so readable);
+        // choosing a line copies it.
+        detailsMenu.removeAllItems()
+        let lines = infoLines()
+        for line in lines.isEmpty ? ["No board tracked"] : lines {
+            let item = NSMenuItem(title: line, action: lines.isEmpty ? nil : #selector(copyInfoLine(_:)), keyEquivalent: "")
+            item.target = self
+            detailsMenu.addItem(item)
         }
-        let at = menu.index(of: fenMenuItem) + 1
-        for (offset, item) in infoItems.enumerated() { menu.insertItem(item, at: at + offset) }
+        let mode = OverlayMode.matching(options)
 
         for item in menu.items + (menu.items.compactMap(\.submenu).flatMap(\.items)) {
             switch item.action {
@@ -390,26 +413,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             case #selector(toggleEnabled): item.state = enabled ? .on : .off
             case #selector(setFlipMode(_:)): item.state = (item.representedObject as? String) == flipMode ? .on : .off
-            case #selector(setTurnMode(_:)): item.state = (item.representedObject as? String) == turnMode ? .on : .off
-            case #selector(toggleMoveSafety): item.state = options.showMoveSafety ? .on : .off
-            case #selector(toggleMates): item.state = options.showMates ? .on : .off
-            case #selector(toggleThreats): item.state = options.showThreats ? .on : .off
-            case #selector(toggleForks): item.state = options.showForks ? .on : .off
-            case #selector(toggleEvalBar): item.state = options.showEvalBar ? .on : .off
-            case #selector(toggleBrilliant): item.state = options.showBrilliant ? .on : .off
-            case #selector(toggleGambits): item.state = options.showGambits ? .on : .off
-            case #selector(toggleMoveReview): item.state = options.showMoveReview ? .on : .off
-            case #selector(toggleBestMove):
-                let inBookLine = options.opening != nil || options.openingHint?.move != nil
-                item.title = inBookLine ? "Show top engine move outside the line" : "Show top engine move (Stockfish)"
-                item.state = options.showBestMove ? .on : .off
+            case #selector(selectMode(_:)): item.state = (item.representedObject as? String) == mode?.rawValue ? .on : .off
+            case #selector(toggleOption(_:)):
+                if let key = item.representedObject as? WritableKeyPath<OverlayOptions, Bool> {
+                    item.state = options[keyPath: key] ? .on : .off
+                }
             case #selector(selectEngineElo(_:)):
                 item.state = (item.representedObject as? Int) == (options.bestMoveElo ?? 0) ? .on : .off
-            case #selector(toggleCritical): item.state = options.showCritical ? .on : .off
-            case #selector(togglePins): item.state = options.showPins ? .on : .off
-            case #selector(toggleDanger): item.state = options.showDanger ? .on : .off
-            case #selector(toggleDefended): item.state = options.showDefended ? .on : .off
-            case #selector(toggleArrows): item.state = options.showAttackerArrows ? .on : .off
             default: break
             }
         }
@@ -439,7 +449,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if let guideTurn {
             lines.append("\(guideTurn) to move in the practice line")
         } else {
-            lines.append("Side to move unknown until a move is played (or set it under Side to move)")
+            lines.append("Side to move unknown until a move is played (press ⌃⌥T to set it)")
         }
         for m in a.mates ?? [] {
             lines.append("Mate in \(m.n) for \(m.side.capitalized): \(m.line.joined(separator: " "))")
@@ -464,11 +474,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     lines.append("Brilliant (!!): \(b.san) (\(b.from)→\(b.to))")
                 }
                 if e.critical == true, let turn = a.turn {
-                    lines.append(String(format: "Critical move for %@: only one move holds, the next best gives away about %.1f",
+                    lines.append(String(format: "Only move for %@: one move holds, the next best gives away about %.1f",
                                         turn.capitalized, e.loss ?? 0))
                 }
             case "not installed": lines.append("Stockfish not installed (brew install stockfish)")
-            case "needs side to move": lines.append("Stockfish: waiting for the side to move")
+            case "needs side to move": lines.append("Stockfish paused: side to move unknown (press ⌃⌥T)")
             default: lines.append("Stockfish: \(e.state)")
             }
         }
@@ -486,6 +496,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleEnabled() {
         enabled.toggle()
         if !enabled { clearOverlay() }
+        updateButtonAccessibility()
+        announce(enabled ? "Overlay on" : "Overlay off")
     }
 
     @objc private func setFlipMode(_ sender: NSMenuItem) {
@@ -493,9 +505,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         clearOverlay()
     }
 
-    @objc private func setTurnMode(_ sender: NSMenuItem) {
-        turnMode = (sender.representedObject as? String) ?? "auto"
+    @objc private func cycleTurnMode() {
+        turnMode = nextTurnMode(turnMode)
         clearOverlay()
+        announce("Side to move: \(turnModeTitle(turnMode))")
+    }
+
+    @objc private func selectMode(_ sender: NSMenuItem) {
+        if let mode = (sender.representedObject as? String).flatMap(OverlayMode.init) { applyMode(mode) }
+    }
+
+    private func applyMode(_ mode: OverlayMode) {
+        mode.apply(to: &options)
+        if mode == .openings, openingMode == .off {
+            openingMode = .automatic
+            UserDefaults.standard.set("auto", forKey: "openingGuide")
+        }
+        saveOptions()
+        announce("\(mode.title) mode")
+    }
+
+    /// Persists the switches that survive a relaunch, and which preset they are (or "custom").
+    private func saveOptions() {
+        for (key, name) in Self.persistedToggles { UserDefaults.standard.set(options[keyPath: key], forKey: name) }
+        UserDefaults.standard.set(OverlayMode.matching(options)?.rawValue ?? "custom", forKey: "overlayMode")
+    }
+
+    @objc private func toggleOption(_ sender: NSMenuItem) {
+        if let key = sender.representedObject as? WritableKeyPath<OverlayOptions, Bool> { toggle(key, name: nil) }
+    }
+
+    private func toggle(_ key: WritableKeyPath<OverlayOptions, Bool>, name: String?) {
+        options[keyPath: key].toggle()
+        saveOptions()
+        if let name { announce("\(name) \(options[keyPath: key] ? "on" : "off")") }
+    }
+
+    @objc private func copyInfoLine(_ sender: NSMenuItem) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(sender.title, forType: .string)
+    }
+
+    // MARK: - Accessibility
+
+    private func announce(_ text: String) {
+        guard let element = statusItem?.button else { return }
+        NSAccessibility.post(element: element, notification: .announcementRequested, userInfo: [
+            .announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue,
+        ])
+    }
+
+    private func updateButtonAccessibility() {
+        let value = !enabled ? "Off" : permissionMissing ? "Capture paused" : status
+        statusItem?.button?.setAccessibilityValue(value)
     }
 
     @objc private func selectOpening(_ sender: NSMenuItem) {
@@ -523,7 +585,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             options.openingHint = nil
             options.openingLabel = options.opening?.name
         }
-        overlayView?.options = options
     }
 
     @objc private func copyLine() {
@@ -532,39 +593,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSPasteboard.general.setString(line.notation, forType: .string)
     }
 
-    @objc private func toggleMoveSafety() { options.showMoveSafety.toggle(); overlayView?.options = options }
-    @objc private func toggleMates() { options.showMates.toggle(); overlayView?.options = options }
-    @objc private func toggleThreats() { options.showThreats.toggle(); overlayView?.options = options }
-    @objc private func toggleForks() { options.showForks.toggle(); overlayView?.options = options }
-    @objc private func toggleEvalBar() { options.showEvalBar.toggle(); overlayView?.options = options }
-    @objc private func toggleBrilliant() {
-        options.showBrilliant.toggle()
-        UserDefaults.standard.set(options.showBrilliant, forKey: "showBrilliant")
-        overlayView?.options = options
-    }
-    @objc private func toggleGambits() {
-        options.showGambits.toggle()
-        UserDefaults.standard.set(options.showGambits, forKey: "showGambits")
-        overlayView?.options = options
-    }
-    @objc private func toggleMoveReview() {
-        options.showMoveReview.toggle()
-        UserDefaults.standard.set(options.showMoveReview, forKey: "showMoveReview")
-        overlayView?.options = options
-    }
-    @objc private func toggleBestMove() { options.showBestMove.toggle(); overlayView?.options = options }
     @objc private func selectEngineElo(_ sender: NSMenuItem) {
         let value = (sender.representedObject as? Int) ?? 0
         options.bestMoveElo = value > 0 ? value : nil
         UserDefaults.standard.set(value, forKey: "bestMoveElo")
-        overlayView?.options = options
     }
-    @objc private func toggleCritical() { options.showCritical.toggle(); overlayView?.options = options }
-    @objc private func togglePins() { options.showPins.toggle(); overlayView?.options = options }
-    @objc private func toggleDanger() { options.showDanger.toggle(); overlayView?.options = options }
-    @objc private func toggleDefended() { options.showDefended.toggle(); overlayView?.options = options }
-    @objc private func toggleArrows() { options.showAttackerArrows.toggle(); overlayView?.options = options }
-
     @objc private func copyFEN() {
         guard let fen = shownFEN else { return }
         NSPasteboard.general.clearContents()
@@ -672,7 +705,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         options.opening = nil
                         options.openingHint = resolved.hint
                         options.openingLabel = resolved.label
-                        overlayView?.options = options
                     }
                 }
                 var engine = analysis.engine, stale = false
@@ -685,6 +717,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 overlayView?.state = OverlayState(boardRect: board, flip: analysis.flip ?? (flipMode == "black"), analysis: analysis,
                                                   engine: engine, engineStale: stale, canvasWidth: overlayView?.bounds.width ?? 0,
                                                   canvasHeight: overlayView?.bounds.height ?? 0)
+                // VoiceOver: threats, only-move warnings and reviews, once each and rate-limited
+                if let state = overlayView?.state, let line = StatusLine.make(state, options: options), line.announce,
+                   announcer.shouldAnnounce(line.spoken) {
+                    announce(line.spoken)
+                }
             } else {
                 candidateFEN = fen
                 if Date().timeIntervalSince(lastConfirmed) >= 0.25 || overlayView?.state?.boardRect != board {
@@ -744,7 +781,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             options.opening = nil
             options.openingHint = nil
             options.openingLabel = nil
-            overlayView?.options = options
         }
     }
 }

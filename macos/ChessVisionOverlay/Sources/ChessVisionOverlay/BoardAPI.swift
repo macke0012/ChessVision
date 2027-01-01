@@ -59,7 +59,7 @@ struct Analysis: Decodable {
         let loss: Double?   // pawns the next-best move gives away
 
         var text: String {
-            if let mate { return mate == 0 ? "#" : "M\(abs(mate))" }
+            if let mate { return mate == 0 ? ((win ?? 0) >= 0 ? "White wins" : "Black wins") : "M\(abs(mate))" }
             if let cp { return String(format: "%+.1f", Double(cp) / 100) }
             return ""
         }
