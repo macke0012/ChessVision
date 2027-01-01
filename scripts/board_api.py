@@ -8,6 +8,12 @@ in an image, recognizes the position and annotates pins and attacked pieces.
     GET  /moves?fen=<placement>&square=e4
          -> {"square", "piece", "moves": [{"to", "san", "kind": safe|trade|blunder|wins|mate, "delta"}]}
          rates each legal move of that piece (as if its side were to move) for the hover tracker.
+    GET  /gambits?fen=<full FEN, or placement>&turn=white|black&depth=14
+         -> gambit explorer for the opening trainer (see chessvision/gambits.py): every book gambit
+            and off-book sacrifice for the side to move, ranked by full-strength Stockfish, each with
+            its eval, verdict, sacrifice, main line, best replies and search depth, plus "settings"
+            (engine, depth, strength). turn is needed with a bare placement (castling then assumed
+            from the piece placement). Takes seconds: one search per candidate move.
     POST /analyze?flip=auto|0|1&region=0|1&turn=auto|white|black&elo=800|full  body: PNG or JPEG bytes of a screen capture
          -> {"found": bool, "bbox": [x0, y0, x1, y1] (image pixels, end-exclusive), "fen": str,
              "flip": bool, "flip_source": str, "uncertain": int, "reused": bool, "ms": float,
@@ -53,7 +59,8 @@ from live_board import DEFAULT_WEIGHTS, DETECT_MAX_SIDE, REGION_DETECT_MAX_SIDE,
 
 from chessvision.board_analysis import (  # noqa: E402
     analyze_position, find_move, find_single_move, infer_side_to_move, move_safety, orientation_score, rotate)
-from chessvision.engine import EngineAnalyser, find_stockfish  # noqa: E402
+from chessvision.engine import EngineAnalyser, engine_board, find_stockfish  # noqa: E402
+from chessvision import gambits  # noqa: E402
 
 MAX_BODY = 64 * 1024 * 1024
 
@@ -189,6 +196,20 @@ def _parse_elo(raw: str | None, default: int | None) -> int | None:
         return default
 
 
+def parse_gambit_query(q: dict) -> tuple[chess.Board, int]:
+    """The position and depth of a /gambits request; ValueError when they don't make a legal position."""
+    fen = q["fen"][0]
+    depth = min(max(int(q.get("depth", [gambits.DEFAULT_DEPTH])[0]), 1), 22)
+    if " " in fen.strip():
+        board = chess.Board(fen)
+    else:
+        turn = {"white": chess.WHITE, "black": chess.BLACK}[q["turn"][0]]
+        board = engine_board(chess.BaseBoard(fen), turn)
+    if board is None or not board.is_valid():
+        raise ValueError("illegal position")
+    return board, depth
+
+
 def make_handler(recognizer: Recognizer, analyser: EngineAnalyser | None = None, default_elo: int | None = None):
     tracker = TurnTracker()
     orientation = OrientationTracker()
@@ -196,6 +217,8 @@ def make_handler(recognizer: Recognizer, analyser: EngineAnalyser | None = None,
     tracking = {"frames": 0, "detected": 0, "region": False}
 
     class Handler(BaseHTTPRequestHandler):
+        gambit_engine = None
+
         def _send(self, status: int, payload: dict) -> None:
             body = json.dumps(payload).encode()
             self.send_response(status)
@@ -220,6 +243,19 @@ def make_handler(recognizer: Recognizer, analyser: EngineAnalyser | None = None,
                     self._send(400, {"error": "need ?fen=<piece placement>&square=<e.g. e4>"})
                     return
                 self._send(200, cached_move_safety(fen, square))
+            elif url.path == "/gambits":
+                if analyser is None:
+                    self._send(200, {"state": "not installed"})
+                    return
+                try:
+                    board, depth = parse_gambit_query(parse_qs(url.query))
+                except (KeyError, IndexError, ValueError):
+                    self._send(400, {"error": "need ?fen=<full FEN> or ?fen=<placement>&turn=white|black, "
+                                              "a legal position, optional &depth=1..22"})
+                    return
+                if Handler.gambit_engine is None:  # its own process: the analyser's engine is busy on its thread
+                    Handler.gambit_engine = gambits.open_engine(analyser.path)
+                self._send(200, {"state": "ready", **gambits.explore(board, Handler.gambit_engine, depth=depth)})
             else:
                 self._send(404, {"error": "not found"})
 
@@ -299,6 +335,8 @@ def main() -> int:
     finally:
         if analyser is not None:
             analyser.close()
+        if server.RequestHandlerClass.gambit_engine is not None:
+            server.RequestHandlerClass.gambit_engine.quit()
     return 0
 
 
